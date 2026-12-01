@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentGuard — Security Audit</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">AgentGuard <span class="version">v0.5.0-dev</span></div>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/infra">Infrastructure</a>
+      <a href="/providers">Providers</a>
+      <a href="/models">Models</a>
+      <a href="/benchmarks">Benchmarks</a>
+      <a href="/optimize">Optimize</a>
+      <a href="/monitor">Monitor</a>
+      <a href="/backup">Backup</a>
+      <a href="/security" class="active">Security</a>
+      <a href="/license">License</a>
+      <a href="/updates">Updates</a>
+      <a href="/settings">Settings</a>
+      <a href="/kanban">Kanban</a>
+    </nav>
+  </header>
+  <main>
+    <h1 data-i18n="h1_security">Security Audit</h1>
+    <p class="hint" data-i18n="security_hint">Read-only-Selbstprüfung des AgentGuard-Systems. Keine Änderungen, keine Secrets.</p>
+    <div class="card">
+      <h3 data-i18n="security_checks">Prüfungen</h3>
+      <table id="checks">
+        <thead><tr><th>Check</th><th>Ergebnis</th><th>Detail</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </main>
+  <footer data-i18n="security_footer">Secret-Maskierung: alle Reports werden vor Ausgabe bereinigt (sk-, AIza, Bearer, ey-JWT).</footer>
+  <script>
+    fetch('/api/security').then(r => r.json()).then(checks => {
+      document.querySelector('#checks tbody').innerHTML = checks.map(c => `<tr><td>${c.name}</td><td class="badge ${c.pass ? 'ok' : 'warn'}">${c.pass ? 'PASS' : 'WARN'}</td><td>${c.detail}</td></tr>`).join('');
+    });
+  </script>
+<script src="/assets/i18n.js"></script></body>
+</html>

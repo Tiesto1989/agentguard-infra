@@ -1,0 +1,12 @@
+[package]
+name = "agentguard-cli"
+version = "0.1.0-alpha"
+edition = "2021"
+
+[dependencies]
+clap = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+agentguard-core = { path = "../agentguard-core" }
+agentguard-providers = { path = "../agentguard-providers" }
+ed25519-dalek = { workspace = true }

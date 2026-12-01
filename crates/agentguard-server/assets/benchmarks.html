@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentGuard — Benchmarks</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <span class="brand">AgentGuard</span>
+    <span class="version">v0.3.0-dev</span>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/infra">Infrastructure</a>
+      <a href="/providers">Providers</a>
+      <a href="/models">Models</a>
+      <a href="/benchmarks" class="active">Benchmarks</a>
+      <a href="/optimize">Optimize</a>
+      <a href="/monitor">Monitor</a>
+      <a href="/backup">Backup</a>
+      <a href="/security">Security</a>
+      <a href="/license">License</a>
+      <a href="/updates">Updates</a>
+      <a href="/settings">Settings</a>
+      <a href="/kanban">Kanban</a>
+    </nav>
+  </header>
+  <main>
+    <h1 data-i18n="h1_benchmarks">Benchmarks (measured)</h1>
+    <div class="card">
+      <h2>Run local benchmark</h2>
+      <div class="kv">
+        <span class="k">Host</span><input id="host" value="127.0.0.1">
+        <span class="k">Port</span><input id="port" type="number" value="8280">
+        <span class="k">Model</span><input id="model" value="local">
+      </div>
+      <button id="run" style="margin-top:12px;background:var(--accent);color:#fff;border:0;padding:8px 14px;border-radius:6px;cursor:pointer">Benchmark ausführen</button>
+      <div id="runresult" style="margin-top:10px"></div>
+    </div>
+    <h2>History</h2>
+    <table id="history">
+      <tr><th>Provider</th><th>Model</th><th>TTFT (ms)</th><th>Prefill (tok/s)</th><th>Decode (tok/s)</th><th>Peak RAM (MB)</th><th>Peak VRAM (MB)</th><th>When</th></tr>
+    </table>
+    <div style="margin-top:12px">
+      <a href="/api/export.json" class="badge col">Export JSON</a>
+      <a href="/api/export.html" class="badge col">Export HTML</a>
+      <a href="/api/export.md" class="badge col">Export Markdown</a>
+    </div>
+  </main>
+  <footer data-i18n="benchmarks_footer">Alle Werte gemessen, in der SQLite-Historie persistiert.</footer>
+  <script>
+    async function loadHistory() {
+      const r = await fetch('/api/benchmarks');
+      const rows = await r.json();
+      const table = document.getElementById('history');
+      rows.forEach(b => {
+        table.insertAdjacentHTML('beforeend', `<tr><td>${b.provider}</td><td class="mono">${b.model}</td><td class="mono">${b.ttft_ms?.toFixed(1) ?? '—'}</td><td class="mono">${b.prefill_tps?.toFixed(1) ?? '—'}</td><td class="mono">${b.decode_tps?.toFixed(1) ?? '—'}</td><td class="mono">${b.peak_ram_mb ?? '—'}</td><td class="mono">${b.peak_vram_mb ?? '—'}</td><td class="mono">${new Date(b.measured_at*1000).toLocaleString()}</td></tr>`);
+      });
+    }
+    document.getElementById('run').onclick = async () => {
+      const body = {
+        host: document.getElementById('host').value,
+        port: parseInt(document.getElementById('port').value),
+        model: document.getElementById('model').value,
+        prompt_tokens: 512,
+        max_output_tokens: 128,
+      };
+      document.getElementById('runresult').textContent = 'Running… (measuring TTFT, decode, peak RAM/VRAM)';
+      const r = await fetch('/api/benchmark/run', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+      const res = await r.json();
+      document.getElementById('runresult').innerHTML = r.ok
+        ? `<span class="badge ok">measured</span> TTFT ${res.ttft_ms?.toFixed(1)} ms · decode ${res.decode_tps?.toFixed(1)} tok/s · peak VRAM ${res.peak_vram_mb ?? '—'} MB`
+        : `<span class="badge miss">failed</span> ${res.error}`;
+      loadHistory();
+    };
+    loadHistory();
+  </script>
+<script src="/assets/i18n.js"></script></body>
+</html>

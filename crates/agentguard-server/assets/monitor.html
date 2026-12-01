@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentGuard — Monitoring</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">AgentGuard <span class="version">v0.5.0-dev</span></div>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/infra">Infrastructure</a>
+      <a href="/providers">Providers</a>
+      <a href="/models">Models</a>
+      <a href="/benchmarks">Benchmarks</a>
+      <a href="/optimize">Optimize</a>
+      <a href="/monitor" class="active">Monitor</a>
+      <a href="/backup">Backup</a>
+      <a href="/security">Security</a>
+      <a href="/license">License</a>
+      <a href="/updates">Updates</a>
+      <a href="/settings">Settings</a>
+      <a href="/kanban">Kanban</a>
+    </nav>
+  </header>
+  <main>
+    <h1 data-i18n="h1_monitor">Continuous Monitoring</h1>
+    <p class="hint" data-i18n="monitor_hint">Regel-Engine: Health-, Speicher-, Temperatur- und Kosten-Checks — alle read-only.</p>
+    <div class="card">
+      <h3 data-i18n="monitor_alerts">Warnungen</h3>
+      <table id="alerts">
+        <thead><tr><th>Regel</th><th>Severity</th><th>Meldung</th><th>Wert</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h3 data-i18n="monitor_health">Provider-Gesundheit</h3>
+      <div id="health"></div>
+    </div>
+  </main>
+  <footer>Letzter Regel-Check live bei Seitenaufruf. Budget-Check: Standard 100 €/Monat (konfigurierbar).</footer>
+  <script>
+    Promise.all([fetch('/api/rules').then(r => r.json()), fetch('/api/providers').then(r => r.json())]).then(([alerts, providers]) => {
+      document.querySelector('#alerts tbody').innerHTML = alerts.map(a => `<tr><td>${a.rule}</td><td class="sev ${a.severity}">${a.severity}</td><td>${a.message}</td><td>${a.value}</td></tr>`).join('') || '<tr><td colspan="4">Keine Alerts — alles im Zielbereich.</td></tr>';
+      document.getElementById('health').innerHTML = providers.map(p => `<div class="kv"><div><b>${p.name}</b><span class="badge ${p.status === 'running' || p.status === 'healthy' ? 'ok' : 'warn'}">${p.status}</span></div></div>`).join('');
+    });
+  </script>
+<script src="/assets/i18n.js"></script></body>
+</html>

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentGuard — Kanban</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <span class="brand">AgentGuard</span>
+    <span class="version">v0.1.0-alpha · live board (read-only)</span>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/infra">Infrastructure</a>
+      <a href="/providers">Providers</a>
+      <a href="/models">Models</a>
+      <a href="/benchmarks">Benchmarks</a>
+      <a href="/license">License</a>
+      <a href="/updates">Updates</a>
+      <a href="/settings">Settings</a>
+      <a href="/kanban" class="active">Kanban</a>
+    </nav>
+  </header>
+  <main>
+    <h1 data-i18n="h1_kanban">Kanban — Milestone Progress</h1>
+    <div id="board"></div>
+  </main>
+  <footer data-i18n="kanban_footer">Quelle: kanban/board.json — einzige Wahrheit, read-only Ansicht.</footer>
+  <script>
+    fetch('/api/kanban').then(r => r.json()).then(board => {
+      const order = ['BACKLOG','READY','IN_PROGRESS','TESTING','BROWSER_REVIEW','BLOCKED','USER_APPROVAL','DONE'];
+      document.getElementById('board').innerHTML = order.map(col => {
+        const tickets = board.tickets.filter(t => t.status === col);
+        if (!tickets.length) return '';
+        return `<div class="column">
+          <div class="column-head"><span class="badge col">${col}</span><span style="color:var(--muted)">${tickets.length}</span></div>
+          ${tickets.map(t => `<div class="ticket">
+            <span class="id">${t.id}</span> <span class="title">${t.title}</span>
+            <div class="meta">deps: ${t.dependencies.join(', ') || '—'} · verify: <code>${t.verification_cmd}</code>${t.commit_ref ? ' · commit: ' + t.commit_ref : ''}</div>
+          </div>`).join('')}
+        </div>`;
+      }).join('');
+    });
+  </script>
+<script src="/assets/i18n.js"></script></body>
+</html>

@@ -1,0 +1,28 @@
+<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>AgentGuard Infra — Launch Preview</title><link rel="stylesheet" href="/assets/style.css"></head><body>
+<header><div class="brand">AgentGuard Infra <span class="version">v1.0.1 Launch Preview</span></div><nav><a href="/">Overview</a><a href="/kanban">Kanban</a></nav></header>
+<main>
+<h1>AgentGuard Infra — <span data-i18n="release_headline">Local-first Analyse, Benchmark und sichere Optimierung von KI-Infrastrukturen</span></h1>
+<p class="hint" data-i18n="release_preview_note">Release-Vorschau für den Gumroad-Start. Alle Screenshots stammen aus der tatsächlich laufenden Anwendung.</p>
+<div class="card"><h3 data-i18n="release_tiers">Produktstufen</h3>
+<table><thead><tr><th data-i18n="release_th_tier">Stufe</th><th data-i18n="release_th_price">Preis</th><th data-i18n="release_th_devices">Geräte</th><th data-i18n="release_th_features">Kern-Features</th></tr></thead><tbody>
+<tr><td>Starter</td><td>19 €</td><td>1</td><td data-i18n="tier_starter">CLI, Hardware-Inventar, Linux-Diagnose, Basis-Discovery, JSON-Report</td></tr>
+<tr><td>Basic</td><td>39 €</td><td>3</td><td data-i18n="tier_basic">+ Web-UI, Provider-Adapter, Modell-Kalkulator, Empfehlungen, Health-Checks</td></tr>
+<tr><td>Advanced</td><td>79 €</td><td>5</td><td data-i18n="tier_advanced">+ Benchmark-Engine, Cloud-Vergleich, Kostenanalyse, Regel-Engine</td></tr>
+<tr><td>Pro</td><td>129 €</td><td>10</td><td data-i18n="tier_pro">+ Auto-Optimierung mit Rollback, Monitoring, Security-Audit, Auto-Updates, API</td></tr>
+<tr><td>Complete</td><td>199 €</td><td>∞ privat</td><td data-i18n="tier_complete">+ Multi-System, Profile, erweiterte Reports</td></tr>
+</tbody></table></div>
+<div class="card"><h3 data-i18n="release_screenshots">Live-Screenshots</h3><div class="gallery">
+<img src="/shots/overview.png" alt="overview"><img src="/shots/infra.png" alt="infra"><img src="/shots/providers.png" alt="providers"><img src="/shots/models.png" alt="models"><img src="/shots/benchmarks.png" alt="benchmarks"><img src="/shots/optimize.png" alt="optimize"><img src="/shots/monitor.png" alt="monitor"><img src="/shots/backup.png" alt="backup"><img src="/shots/security.png" alt="security"><img src="/shots/license.png" alt="license">
+</div></div>
+<div class="card"><h3 data-i18n="release_artifacts">Release-Artefakte</h3>
+<ul>
+<li><a href="/download/agentguard-starter-1.0.1.tar.gz">Starter (19 €)</a> · <a href="/download/agentguard-basic-1.0.1.tar.gz">Basic (39 €)</a> · <a href="/download/agentguard-advanced-1.0.1.tar.gz">Advanced (79 €)</a> · <a href="/download/agentguard-pro-1.0.1.tar.gz">Pro (129 €)</a> · <a href="/download/agentguard-complete-1.0.1.tar.gz">Complete (199 €)</a> — <span data-i18n="release_license_note">jeweils mit vorinstallierter, signierter Lizenz</span></li>
+<li><a href="/download/agentguard-1.0.1-amd64.deb">agentguard-1.0.1-amd64.deb</a> (Debian/Ubuntu)</li>
+<li><a href="/download/SHA256SUMS">SHA256SUMS</a></li>
+<li><a href="/download/manifest-stable.json">manifest-stable.json</a> (Ed25519-signiertes Update-Manifest)</li>
+</ul>
+<p class="hint" data-i18n="release_e2e">E2E verifiziert: Tamper-Test (Signatur), Corrupted-Artifact-Test (Hash), Downgrade-Schutz, Rollback — 6/6 PASS. Cleanroom-Test im Ubuntu-24.04-Container: .deb-Installation und CLI-Scan funktionierten.</p>
+</div>
+</main>
+<style>.gallery img{width:100%;max-width:640px;border:1px solid #2a3542;border-radius:8px;margin:8px 0}</style>
+<script src="/assets/i18n.js"></script></body></html>

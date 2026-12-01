@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentGuard — Backup & Recovery</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">AgentGuard <span class="version">v0.5.0-dev</span></div>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/infra">Infrastructure</a>
+      <a href="/providers">Providers</a>
+      <a href="/models">Models</a>
+      <a href="/benchmarks">Benchmarks</a>
+      <a href="/optimize">Optimize</a>
+      <a href="/monitor">Monitor</a>
+      <a href="/backup" class="active">Backup</a>
+      <a href="/security">Security</a>
+      <a href="/license">License</a>
+      <a href="/updates">Updates</a>
+      <a href="/settings">Settings</a>
+      <a href="/kanban">Kanban</a>
+    </nav>
+  </header>
+  <main>
+    <h1 data-i18n="h1_backup">Backup & Recovery</h1>
+    <p class="hint" data-i18n="backup_hint">Transaktionsablauf: Pre-Snapshot → Vorher-Messung → Änderung → Nachher-Messung → Auto-Rollback bei Regression. Der Demo-Lauf arbeitet ausschließlich in einer isolierten Test-Config (<code>artifacts/test_config.json</code>) gegen einen lokalen Mock-Endpoint — produktive Konfigurationen werden nie angefasst.</p>
+    <button id="demo" style="background:var(--accent);color:#fff;border:0;padding:10px 16px;border-radius:6px;cursor:pointer">Rollback-Demo ausführen</button>
+    <div class="card" style="margin-top:16px">
+      <h3 data-i18n="backup_log">Transaktionsprotokoll</h3>
+      <table id="tx">
+        <thead><tr><th>ID</th><th>Config</th><th>Before hash</th><th>After hash</th><th>Before tok/s</th><th>After tok/s</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </main>
+  <footer>Snapshots: <code>artifacts/snapshots/</code> — SHA-256-verifiziert.</footer>
+  <script>
+    function render(txs) {
+      document.querySelector('#tx tbody').innerHTML = txs.map(t => `<tr><td>${t.id}</td><td>${t.config_path}</td><td>${t.before_hash.slice(0,10)}</td><td>${t.after_hash.slice(0,10)}</td><td>${t.before_metric ? t.before_metric.toFixed(1) : '–'}</td><td>${t.after_metric ? t.after_metric.toFixed(1) : '–'}</td><td class="badge ${t.rolled_back ? 'warn' : 'ok'}">${t.status}</td></tr>`).join('') || '<tr><td colspan="7">Noch keine Transaktionen.</td></tr>';
+    }
+    fetch('/api/transactions').then(r => r.json()).then(render);
+    document.getElementById('demo').onclick = async () => {
+      document.getElementById('demo').textContent = 'Running (2 Benchmarks, ~10 s)…';
+      const r = await fetch('/api/transactions/demo', { method: 'POST' });
+      const t = await r.json();
+      fetch('/api/transactions').then(x => x.json()).then(render);
+      document.getElementById('demo').textContent = 'Run rollback demo';
+    };
+  </script>
+<script src="/assets/i18n.js"></script></body>
+</html>

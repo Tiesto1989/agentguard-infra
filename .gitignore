@@ -1,0 +1,8 @@
+target/
+keys/
+release/*
+!release/preview.html
+*.tar.gz
+*.deb
+kanban/
+STATE.md

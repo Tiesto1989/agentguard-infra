@@ -1,0 +1,16 @@
+[package]
+name = "agentguard-core"
+version = "0.1.0-alpha"
+edition = "2021"
+
+[dependencies]
+aes-gcm = "0.11.1"
+base64 = "0.23.1"
+ed25519-dalek = "3.0.0"
+rustls = "0.23.46"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11.3"
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+tokio = { workspace = true }
+webpki-roots = "1.0.12"

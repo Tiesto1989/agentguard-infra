@@ -1,0 +1,13 @@
+[package]
+name = "agentguard-server"
+version = "0.1.0-alpha"
+edition = "2021"
+
+[dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+futures = "0.3"
+agentguard-core = { path = "../agentguard-core" }
+agentguard-providers = { path = "../agentguard-providers" }

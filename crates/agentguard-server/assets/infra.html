@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentGuard — Infrastructure</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <span class="brand">AgentGuard</span>
+    <span class="version">v0.1.0-alpha</span>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/infra" class="active">Infrastructure</a>
+      <a href="/providers">Providers</a>
+      <a href="/models">Models</a>
+      <a href="/benchmarks">Benchmarks</a>
+      <a href="/optimize">Optimize</a>
+      <a href="/monitor">Monitor</a>
+      <a href="/backup">Backup</a>
+      <a href="/security">Security</a>
+      <a href="/license">License</a>
+      <a href="/updates">Updates</a>
+      <a href="/settings">Settings</a>
+      <a href="/kanban">Kanban</a>
+    </nav>
+  </header>
+  <main>
+    <h1 data-i18n="h1_infra">Infrastructure (read-only scan)</h1>
+    <div class="card">
+      <h2>CPU</h2>
+      <table id="cpu-table"></table>
+      <h2>Memory</h2>
+      <table id="ram-table"></table>
+      <h2>GPUs</h2>
+      <table id="gpu-table"></table>
+      <h2>Disks</h2>
+      <table id="disk-table"></table>
+    </div>
+  </main>
+  <footer data-i18n="infra_footer">Quelle: /proc, /sys, nvidia-smi (read-only). Scan-Zeitpunkt wird mitgeliefert.</footer>
+  <script>
+    fetch('/api/hardware').then(r => r.json()).then(hw => {
+      document.getElementById('cpu-table').innerHTML =
+        `<tr><th>Model</th><td class="mono">${hw.cpu.model}</td></tr>` +
+        `<tr><th>Vendor</th><td class="mono">${hw.cpu.vendor}</td></tr>` +
+        `<tr><th>Cores</th><td class="mono">${hw.cpu.cores}</td></tr>` +
+        `<tr><th>Arch</th><td class="mono">${hw.cpu.arch}</td></tr>`;
+      document.getElementById('ram-table').innerHTML =
+        `<tr><th>Total</th><td class="mono">${hw.ram.total_mb} MB</td></tr>` +
+        `<tr><th>Available</th><td class="mono">${hw.ram.available_mb} MB</td></tr>`;
+      document.getElementById('gpu-table').innerHTML = hw.gpus.length
+        ? `<tr><th>Vendor</th><th>Name</th><th>VRAM</th><th>Driver</th><th>Source</th></tr>` +
+          hw.gpus.map(g => `<tr><td>${g.vendor}</td><td class="mono">${g.name}</td><td class="mono">${g.vram_mb ?? 'n/a'}</td><td class="mono">${g.driver ?? 'n/a'}</td><td class="mono">${g.source}</td></tr>`).join('')
+        : '<tr><td>No GPU detected</td></tr>';
+      document.getElementById('disk-table').innerHTML = hw.disks.length
+        ? `<tr><th>Device</th><th>Size</th></tr>` + hw.disks.map(d => `<tr><td class="mono">${d.device}</td><td class="mono">${d.size_mb} MB</td></tr>`).join('')
+        : '<tr><td>n/a</td></tr>';
+    });
+  </script>
+<script src="/assets/i18n.js"></script></body>
+</html>

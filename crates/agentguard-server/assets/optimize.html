@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentGuard — Optimization</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">AgentGuard <span class="version">v0.5.0-dev</span></div>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/infra">Infrastructure</a>
+      <a href="/providers">Providers</a>
+      <a href="/models">Models</a>
+      <a href="/benchmarks">Benchmarks</a>
+      <a href="/optimize" class="active">Optimize</a>
+      <a href="/monitor">Monitor</a>
+      <a href="/backup">Backup</a>
+      <a href="/security">Security</a>
+      <a href="/license">License</a>
+      <a href="/updates">Updates</a>
+      <a href="/settings">Settings</a>
+      <a href="/kanban">Kanban</a>
+    </nav>
+  </header>
+  <main>
+    <h1 data-i18n="h1_optimize">Optimization</h1>
+    <div class="pipeline">
+      <span>Analyze</span> → <span>Recommend</span> → <span>Manual Approval</span> → <span>Controlled Auto</span> → <span>Continuous Monitor</span>
+    </div>
+    <p class="hint" data-i18n="optimize_hint">Automatische Änderungen sind standardmäßig gesperrt — jede Empfehlung braucht explizite Freigabe. Änderungen laufen nur in isolierten Test-Configs mit Rollback.</p>
+    <div id="recs"></div>
+  </main>
+  <footer>Empfehlungen regelbasiert aus gemessenen Hardware-/Benchmark-Daten. Theoretische Effekte sind markiert.</footer>
+  <script>
+    fetch('/api/recommendations').then(r => r.json()).then(recs => {
+      const stages = ['analyze', 'recommend', 'approval', 'controlled_auto', 'monitor'];
+      document.getElementById('recs').innerHTML = recs.map(r => `
+        <div class="card">
+          <h3>${r.area} <span class="badge ${r.basis === 'measured' ? 'ok' : 'warn'}">${r.basis}</span></h3>
+          <div class="kv">
+            <div><b>Ist-Zustand</b><span>${r.current_state}</span></div>
+            <div><b>Engpass</b><span>${r.bottleneck}</span></div>
+            <div><b>Maßnahme</b><span>${r.action}</span></div>
+            <div><b>Erwarteter Effekt</b><span>${r.expected_effect}</span></div>
+            <div><b>Risiko</b><span>${r.risk}</span></div>
+            <div><b>Messmethode</b><span>${r.measurement}</span></div>
+            <div><b>Rollback-Plan</b><span>${r.rollback}</span></div>
+          </div>
+          <div class="stage">${stages.map(s => `<span class="stagechip ${s === r.stage ? 'on' : ''}">${s}</span>`).join('')} <span class="badge">${r.status}</span></div>
+        </div>`).join('') || '<p>Keine Empfehlungen — System im Zielbereich.</p>';
+    });
+  </script>
+<script src="/assets/i18n.js"></script></body>
+</html>

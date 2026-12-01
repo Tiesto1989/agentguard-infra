@@ -1,0 +1,6 @@
+<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>AgentGuard — Updates</title><link rel="stylesheet" href="/assets/style.css"></head><body>
+<header><div class="brand">AgentGuard <span class="version">v0.9.0-rc</span></div><nav>
+<a href="/">Overview</a><a href="/infra">Infrastructure</a><a href="/providers">Providers</a><a href="/models">Models</a><a href="/benchmarks">Benchmarks</a><a href="/optimize">Optimize</a><a href="/monitor">Monitor</a><a href="/backup">Backup</a><a href="/security">Security</a><a href="/license">License</a><a href="/updates" class="active">Updates</a><a href="/settings">Settings</a><a href="/kanban">Kanban</a></nav></header>
+<main><h1 data-i18n="h1_updates">Updates</h1><p class="hint" data-i18n="updates_hint">Signierte Manifeste (Ed25519) plus SHA-256-Artefakt-Hashes. Downgrade-Schutz aktiv. Kanäle: stable, beta.</p>
+<div class="card"><h3 data-i18n="updates_manifest">Manifest (stable)</h3><pre id="manifest"></pre></div></main>
+<script>fetch('/api/updates').then(r=>r.json()).then(d=>{document.getElementById('manifest').textContent=JSON.stringify(d,null,2);});</script><script src="/assets/i18n.js"></script></body></html>

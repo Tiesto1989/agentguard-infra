@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentGuard — Overview</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <span class="brand">AgentGuard</span>
+    <span class="version">v0.1.0-alpha · local-first · read-only scans</span>
+    <nav>
+      <a href="/" class="active">Overview</a>
+      <a href="/infra">Infrastructure</a>
+      <a href="/providers">Providers</a>
+      <a href="/models">Models</a>
+      <a href="/benchmarks">Benchmarks</a>
+      <a href="/optimize">Optimize</a>
+      <a href="/monitor">Monitor</a>
+      <a href="/backup">Backup</a>
+      <a href="/security">Security</a>
+      <a href="/license">License</a>
+      <a href="/updates">Updates</a>
+      <a href="/settings">Settings</a>
+      <a href="/kanban">Kanban</a>
+    </nav>
+  </header>
+  <main>
+    <h1 data-i18n="h1_overview">Overview</h1>
+    <div class="grid">
+      <div class="card">
+        <h3>System</h3>
+        <div class="kv" id="system"></div>
+      </div>
+      <div class="card">
+        <h3>GPUs</h3>
+        <div class="kv" id="gpus"></div>
+      </div>
+      <div class="card">
+        <h3>Providers</h3>
+        <div id="providers"></div>
+      </div>
+    </div>
+  </main>
+  <footer data-i18n="index_footer">AgentGuard — alle Werte live gemessen, keine Schätzungen.</footer>
+  <script>
+    async function j(u){ const r = await fetch(u); return r.json(); }
+    j('/api/hardware').then(hw => {
+      document.getElementById('system').innerHTML =
+        `<span class="k">CPU</span><span class="v">${hw.cpu.model} (${hw.cpu.cores} cores)</span>` +
+        `<span class="k">RAM</span><span class="v">${hw.ram.total_mb} MB total / ${hw.ram.available_mb} MB avail</span>` +
+        `<span class="k">OS</span><span class="v">${hw.os.distro}</span>` +
+        `<span class="k">Kernel</span><span class="v">${hw.os.kernel}</span>`;
+      document.getElementById('gpus').innerHTML = hw.gpus.length
+        ? hw.gpus.map(g => `<span class="k">${g.vendor}</span><span class="v">${g.name}${g.vram_mb ? ' · ' + g.vram_mb + ' MB VRAM' : ''}</span>`).join('')
+        : '<span class="k">GPU</span><span class="v">none detected</span>';
+    });
+    j('/api/providers').then(ps => {
+      document.getElementById('providers').innerHTML = ps.map(p =>
+        `<div class="kv"><span class="k">${p.name}</span><span class="v">` +
+        (p.status.found ? `<span class="badge ok">found</span>` : `<span class="badge miss">not found</span>`) +
+        (p.health.ok ? ` <span class="badge ok">healthy</span>` : ` <span class="badge miss">down</span>`) +
+        `</span></div>`).join('');
+    });
+  </script>
+<script src="/assets/i18n.js"></script></body>
+</html>
