@@ -28,7 +28,7 @@ fn load_license(explicit: Option<&str>) -> Option<agentguard_core::license::Sign
     }
     None
 }
-use agentguard_core::{benchmark::{run_benchmark, run_benchmark_paused, BenchmarkTarget}, hardware, history, report};
+use agentguard_core::{benchmark::{run_benchmark, run_benchmark_paused, run_baseline, BaselineConfig, BenchmarkTarget}, hardware, history, report};
 use agentguard_providers::adapters::all_adapters;
 use agentguard_providers::{ProviderAdapter, ProviderStatus};
 
@@ -59,6 +59,27 @@ enum Command {
         max_output_tokens: usize,
         #[arg(long)]
         pause: bool,
+        #[arg(long, default_value = "agentguard.db")]
+        db: String,
+    },
+    /// Clean hardware baseline: stop GPU services, run isolated llama-server, measure, restore
+    Baseline {
+        #[arg(long, default_value = "/home/fenris/.hermes/cache/scratch/qwen2.5-1.5b-q4k.gguf")]
+        model: String,
+        #[arg(long, default_value = "/usr/local/bin/llama-server")]
+        llama_server: String,
+        #[arg(long, default_value = "8282")]
+        port: u16,
+        #[arg(long, default_value = "0")]
+        gpu: u32,
+        #[arg(long, default_value = "4096")]
+        ctx: usize,
+        #[arg(long, default_value = "strata.service,llama-vision.service")]
+        stop_services: String,
+        #[arg(long, default_value = "1000")]
+        prompt_tokens: usize,
+        #[arg(long, default_value = "200")]
+        max_output_tokens: usize,
         #[arg(long, default_value = "agentguard.db")]
         db: String,
     },
@@ -138,6 +159,28 @@ async fn main() {
                     println!("{}", serde_json::to_string_pretty(&run).unwrap());
                 }
                 Err(e) => eprintln!("benchmark failed: {e}"),
+            }
+        }
+        Command::Baseline { model, llama_server, port, gpu, ctx, stop_services, prompt_tokens, max_output_tokens, db } => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "benchmark_engine") => {}
+                _ => { eprintln!("feature 'benchmark_engine' requires an Advanced license (79 EUR). Run: agentguard license --key <file>"); std::process::exit(1); }
+            }
+            let cfg = BaselineConfig {
+                model_path: model,
+                llama_server,
+                port,
+                gpu_index: gpu,
+                ctx_size: ctx,
+                stop_services: stop_services.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            };
+            match run_baseline(&cfg, prompt_tokens, max_output_tokens) {
+                Ok(run) => {
+                    let pool = history::init_history(&db).await.expect("db init");
+                    history::record(&pool, &run).await.expect("record");
+                    println!("{}", serde_json::to_string_pretty(&run).unwrap());
+                }
+                Err(e) => eprintln!("baseline failed: {e}"),
             }
         }
         Command::LicenseIssue { tier, device, key_file, days } => {

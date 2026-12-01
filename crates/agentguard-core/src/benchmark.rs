@@ -1,7 +1,7 @@
 //! Benchmark-Engine: TTFT, Prefill tok/s, Decode tok/s, Peak RAM/VRAM.
 //! Alle Werte sind gemessen (kind = "measured"), mit reproduzierbaren Metadaten.
 
-use crate::http::http_post_stream;
+use crate::http::{http_post_stream, http_get};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::process::Command;
@@ -340,6 +340,80 @@ pub fn run_benchmark(target: &BenchmarkTarget, prompt_tokens: usize, max_output_
 
 pub fn run_benchmark_paused(target: &BenchmarkTarget, prompt_tokens: usize, max_output_tokens: usize, timeout_ms: u64) -> Result<BenchmarkRun, String> {
     run_benchmark_inner(target, prompt_tokens, max_output_tokens, timeout_ms, true)
+}
+
+#[derive(Debug, Clone)]
+pub struct BaselineConfig {
+    pub model_path: String,
+    pub llama_server: String,
+    pub port: u16,
+    pub gpu_index: u32,
+    pub ctx_size: usize,
+    pub stop_services: Vec<String>,
+}
+
+/// Stop/start a systemd service, trying plain then sudo (for non-root users).
+fn service_action(action: &str, svc: &str) -> bool {
+    if Command::new("systemctl").args([action, svc]).output().map(|o| o.status.success()).unwrap_or(false) {
+        return true;
+    }
+    Command::new("sudo").args(["systemctl", action, svc]).output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Clean hardware baseline: stop the production GPU services (freeing VRAM),
+/// spawn an isolated llama-server with a known model, benchmark it, tear it
+/// down, and restart the stopped services. This measures the raw machine
+/// independent of the tuned production stack.
+pub fn run_baseline(cfg: &BaselineConfig, prompt_tokens: usize, max_output_tokens: usize) -> Result<BenchmarkRun, String> {
+    // 1. Stop competing GPU services to free VRAM.
+    for svc in &cfg.stop_services {
+        service_action("stop", svc);
+    }
+    // give the GPU a moment to release VRAM
+    thread::sleep(Duration::from_secs(3));
+    // 2. Spawn the isolated baseline server on the chosen GPU.
+    let mut cmd = Command::new(&cfg.llama_server);
+    cmd.args([
+        "-m", &cfg.model_path,
+        "--host", "127.0.0.1",
+        "--port", &cfg.port.to_string(),
+        "--ctx-size", &cfg.ctx_size.to_string(),
+        "-ngl", "99",
+    ]);
+    cmd.env("CUDA_VISIBLE_DEVICES", cfg.gpu_index.to_string());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            for svc in &cfg.stop_services { service_action("start", svc); }
+            return Err(format!("failed to start baseline server: {e}"));
+        }
+    };
+    // 3. Wait for readiness (poll /v1/models up to 60s).
+    let mut ready = false;
+    for _ in 0..120 {
+        if let Ok(r) = http_get("127.0.0.1", cfg.port, "/v1/models", 2000) {
+            if r.status == 200 { ready = true; break; }
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    if !ready {
+        child.kill(); child.wait();
+        for svc in &cfg.stop_services { service_action("start", svc); }
+        return Err("baseline server did not become ready".into());
+    }
+    // 4. Benchmark the clean instance.
+    let target = BenchmarkTarget {
+        provider: "baseline".into(),
+        host: "127.0.0.1".into(),
+        port: cfg.port,
+        path: "/v1/chat/completions".into(),
+        model: cfg.model_path.clone(),
+    };
+    let run = run_benchmark(&target, prompt_tokens, max_output_tokens, 60_000);
+    // 5. Tear down and restart services.
+    child.kill(); child.wait();
+    for svc in &cfg.stop_services { service_action("start", svc); }
+    run
 }
 
 fn run_benchmark_inner(target: &BenchmarkTarget, prompt_tokens: usize, max_output_tokens: usize, timeout_ms: u64, pause_competitors: bool) -> Result<BenchmarkRun, String> {
