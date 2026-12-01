@@ -81,6 +81,29 @@ fn vram_used_mb() -> Option<u64> {
     Some(max)
 }
 
+/// Max GPU utilization (%) across all GPUs during the run. Used to flag a
+/// benchmark as "contended" when other processes (e.g. the agent itself) share
+/// the GPU, which makes throughput numbers unreliable.
+fn gpu_util_max_pct() -> Option<u64> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut max = 0u64;
+    for line in text.lines() {
+        if let Ok(v) = line.trim().parse::<u64>() {
+            if v > max {
+                max = v;
+            }
+        }
+    }
+    Some(max)
+}
+
 pub fn run_benchmark(target: &BenchmarkTarget, prompt_tokens: usize, max_output_tokens: usize, timeout_ms: u64) -> Result<BenchmarkRun, String> {
     let prompt = "word ".repeat(prompt_tokens.max(1));
     let body = serde_json::json!({
@@ -117,12 +140,24 @@ pub fn run_benchmark(target: &BenchmarkTarget, prompt_tokens: usize, max_output_
             thread::sleep(Duration::from_millis(500));
         }
     });
+    let peak_gpu_util = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let util_clone = peak_gpu_util.clone();
+    let util_stop = stop.clone();
+    let util_sampler = thread::spawn(move || {
+        while !util_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(u) = gpu_util_max_pct() {
+                util_clone.fetch_max(u, std::sync::atomic::Ordering::Relaxed);
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
 
     let result = http_post_stream(&target.host, target.port, &target.path, &body_str, timeout_ms);
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     ram_sampler.join().map_err(|_| "sampler join failed")?;
     vram_sampler.join().map_err(|_| "sampler join failed")?;
+    util_sampler.join().map_err(|_| "sampler join failed")?;
 
     let (status, tokens, _) = result?;
     if status != 200 {
@@ -155,6 +190,7 @@ pub fn run_benchmark(target: &BenchmarkTarget, prompt_tokens: usize, max_output_
         None
     };
 
+    let gpu_util_max = peak_gpu_util.load(std::sync::atomic::Ordering::Relaxed);
     Ok(BenchmarkRun {
         id: format!("bench-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros()),
         provider: target.provider.clone(),
@@ -174,6 +210,8 @@ pub fn run_benchmark(target: &BenchmarkTarget, prompt_tokens: usize, max_output_
             "prompt_tokens": prompt_tokens,
             "max_output_tokens": max_output_tokens,
             "streamed_tokens": tokens.len(),
+            "gpu_util_max_pct": gpu_util_max,
+            "contention": gpu_util_max >= 50,
         }),
     })
 }
