@@ -104,7 +104,245 @@ fn gpu_util_max_pct() -> Option<u64> {
     Some(max)
 }
 
+/// Per-GPU utilization array (index = GPU index).
+fn gpu_util_per_gpu() -> Vec<u64> {
+    let out = match Command::new("nvidia-smi")
+        .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u64>().ok())
+        .collect()
+}
+
+/// GPU index used by a given PID (via nvidia-smi compute-apps + uuid mapping).
+fn pid_gpu_index(pid: u32) -> Option<usize> {
+    let apps = Command::new("nvidia-smi")
+        .args(["--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    let gpus = Command::new("nvidia-smi")
+        .args(["--query-gpu=index,uuid", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    if !apps.status.success() || !gpus.status.success() {
+        return None;
+    }
+    let uuid_to_index: std::collections::HashMap<String, usize> = String::from_utf8_lossy(&gpus.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split(',');
+            let idx = it.next()?.trim().parse::<usize>().ok()?;
+            let uuid = it.next()?.trim().to_string();
+            Some((uuid, idx))
+        })
+        .collect();
+    for line in String::from_utf8_lossy(&apps.stdout).lines() {
+        let mut it = line.split(',');
+        let p = it.next()?.trim().parse::<u32>().ok()?;
+        let uuid = it.next()?.trim().to_string();
+        if p == pid {
+            if let Some(idx) = uuid_to_index.get(&uuid) {
+                return Some(*idx);
+            }
+        }
+    }
+    None
+}
+
+/// PIDs of processes currently using GPU compute (read-only detection).
+fn gpu_compute_pids() -> Vec<u32> {
+    let out = match Command::new("nvidia-smi")
+        .args(["--query-compute-apps=pid", "--format=csv,noheader"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect()
+}
+
+const AGENT_NAMES: &[&str] = &["hermes", "claude", "codex", "openclaw", "claw", "aider", "opencode", "cline", "cursor"];
+
+fn proc_ppid(pid: u32) -> Option<u32> {
+    let s = std::fs::read_to_string(format!("/proc/{}/status", pid)).ok()?;
+    for line in s.lines() {
+        if line.starts_with("PPid:") {
+            return line.split_whitespace().nth(1)?.parse().ok();
+        }
+    }
+    None
+}
+
+fn proc_comm(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{}/comm", pid)).ok().map(|s| s.trim().to_lowercase())
+}
+
+/// Detect whether the benchmark was triggered by an AI agent (Hermes, Claude
+/// Code, Codex, OpenClaw, ...). Walks the process ancestry and checks env vars.
+fn detect_agent_origin() -> Option<String> {
+    for (var, name) in [("HERMES_HOME", "hermes"), ("CLAUDE_CODE", "claude"), ("CODEX_HOME", "codex"), ("OPENCLAW", "openclaw")] {
+        if std::env::var(var).is_ok() {
+            return Some(name.to_string());
+        }
+    }
+    let mut pid = std::process::id();
+    for _ in 0..12 {
+        let ppid = match proc_ppid(pid) {
+            Some(p) => p,
+            None => break,
+        };
+        if ppid <= 1 {
+            break;
+        }
+        if let Some(comm) = proc_comm(ppid) {
+            for k in AGENT_NAMES {
+                if comm.contains(k) {
+                    return Some(k.to_string());
+                }
+            }
+        }
+        pid = ppid;
+    }
+    None
+}
+
+/// All descendant PIDs of `root` (the target's serving chain: HTTP server +
+/// its GPU engine + any worker it spawned). Generic — no systemd required.
+fn descendants(root: u32) -> std::collections::HashSet<u32> {
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let pid: u32 = match entry.file_name().to_string_lossy().parse() {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if let Some(pp) = proc_ppid(pid) {
+                children.entry(pp).or_default().push(pid);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(p) = stack.pop() {
+        if let Some(kids) = children.get(&p) {
+            for &k in kids {
+                if seen.insert(k) {
+                    stack.push(k);
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// systemd service name a PID belongs to (e.g. "strata.service"), from cgroup.
+fn service_of(pid: u32) -> Option<String> {
+    let s = std::fs::read_to_string(format!("/proc/{}/cgroup", pid)).ok()?;
+    for line in s.lines() {
+        if let Some(rest) = line.split("::").nth(1) {
+            if let Some(svc) = rest.rsplit('/').next() {
+                if svc.ends_with(".service") {
+                    return Some(svc.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Nearest known agent ancestor PID (the gateway that drives inference).
+fn agent_ancestor_pid() -> Option<u32> {
+    let mut pid = std::process::id();
+    for _ in 0..12 {
+        let ppid = match proc_ppid(pid) {
+            Some(p) => p,
+            None => return None,
+        };
+        if ppid <= 1 {
+            return None;
+        }
+        if let Some(comm) = proc_comm(ppid) {
+            for k in AGENT_NAMES {
+                if comm.contains(k) {
+                    return Some(ppid);
+                }
+            }
+        }
+        pid = ppid;
+    }
+    None
+}
+
+/// PID of the process listening on the given TCP port (the benchmark target).
+fn port_pid(port: u16) -> Option<u32> {
+    let out = Command::new("ss").args(["-tlnp"]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains(&format!(":{}", port)) {
+            if let Some(m) = line.find("pid=") {
+                let pid: String = line[m + 4..].chars().take_while(|c| c.is_digit(10)).collect();
+                if let Ok(p) = pid.parse::<u32>() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// SIGSTOPs the given PIDs on creation and guarantees SIGCONT on Drop, so a
+/// paused process is always resumed even if the benchmark panics or errors.
+struct PauseGuard {
+    pids: Vec<u32>,
+    paused: Vec<u32>,
+}
+impl PauseGuard {
+    fn new(pids: Vec<u32>) -> Self {
+        let mut paused = Vec::new();
+        for &p in &pids {
+            if Command::new("kill").args(["-STOP", &p.to_string()]).output().is_ok() {
+                // only count processes that are actually in stopped state
+                if let Ok(s) = std::fs::read_to_string(format!("/proc/{}/stat", p)) {
+                    if s.split_whitespace().nth(2).unwrap_or("?") == "T" {
+                        paused.push(p);
+                    }
+                }
+            }
+        }
+        PauseGuard { pids, paused }
+    }
+}
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        for &p in &self.paused {
+            Command::new("kill").args(["-CONT", &p.to_string()]).output().ok();
+        }
+    }
+}
+
 pub fn run_benchmark(target: &BenchmarkTarget, prompt_tokens: usize, max_output_tokens: usize, timeout_ms: u64) -> Result<BenchmarkRun, String> {
+    run_benchmark_inner(target, prompt_tokens, max_output_tokens, timeout_ms, false)
+}
+
+pub fn run_benchmark_paused(target: &BenchmarkTarget, prompt_tokens: usize, max_output_tokens: usize, timeout_ms: u64) -> Result<BenchmarkRun, String> {
+    run_benchmark_inner(target, prompt_tokens, max_output_tokens, timeout_ms, true)
+}
+
+fn run_benchmark_inner(target: &BenchmarkTarget, prompt_tokens: usize, max_output_tokens: usize, timeout_ms: u64, pause_competitors: bool) -> Result<BenchmarkRun, String> {
     let prompt = "word ".repeat(prompt_tokens.max(1));
     let body = serde_json::json!({
         "model": target.model,
@@ -113,6 +351,39 @@ pub fn run_benchmark(target: &BenchmarkTarget, prompt_tokens: usize, max_output_
         "stream": true,
     });
     let body_str = body.to_string();
+
+    // Identify the target's own process (the inference server we benchmark) and
+    // the tool's own process. Everything else on the GPU is a competitor that we
+    // pause for the duration of the run and resume afterwards (PauseGuard::drop).
+    let target_pid = port_pid(target.port);
+    let self_pid = std::process::id();
+    let agent_origin = detect_agent_origin();
+    let agent_pid = agent_ancestor_pid();
+    // The target's own serving chain (HTTP server + its GPU engine + workers)
+    // must never be paused — that is what we are measuring. Identify it via the
+    // process tree, not via systemd (which may not exist).
+    let target_chain = if let Some(tp) = target_pid {
+        let mut s = descendants(tp);
+        s.insert(tp);
+        s
+    } else {
+        std::collections::HashSet::new()
+    };
+    let mut competitors: Vec<u32> = gpu_compute_pids()
+        .into_iter()
+        .filter(|&p| p != self_pid && !target_chain.contains(&p))
+        .collect();
+    // If an agent triggered this benchmark, pause its gateway too so its own
+    // inference (which hits the target) does not contaminate the measurement.
+    // The agent is blocked on this tool call, so pausing it is safe; the guard
+    // resumes it and the session continues seamlessly.
+    if let Some(ap) = agent_pid {
+        if Some(ap) != target_pid && ap != self_pid && !competitors.contains(&ap) {
+            competitors.push(ap);
+        }
+    }
+    let guard = if pause_competitors { Some(PauseGuard::new(competitors.clone())) } else { None };
+    let paused_verified = guard.as_ref().map(|g| g.paused.clone()).unwrap_or_default();
 
     let initial_avail = mem_available_mb();
     // Resource-Sampler während des Runs
@@ -212,6 +483,9 @@ pub fn run_benchmark(target: &BenchmarkTarget, prompt_tokens: usize, max_output_
             "streamed_tokens": tokens.len(),
             "gpu_util_max_pct": gpu_util_max,
             "contention": gpu_util_max >= 50,
+            "agent_origin": agent_origin,
+            "paused_competitors": pause_competitors.then(|| competitors.clone()),
+            "paused_verified": paused_verified,
         }),
     })
 }
@@ -259,5 +533,23 @@ mod tests {
         let target = BenchmarkTarget { provider: "mock".into(), host: "127.0.0.1".into(), port, path: "/v1/chat/completions".into(), model: "x".into() };
         assert!(run_benchmark(&target, 10, 10, 5000).is_err());
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn descendants_finds_spawned_child() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let cp = child.id();
+        let d = descendants(std::process::id());
+        assert!(d.contains(&cp), "child pid {} not found in descendants", cp);
+        child.kill().ok();
+        child.wait().ok();
+    }
+
+    #[test]
+    fn detect_agent_origin_from_env() {
+        std::env::set_var("HERMES_HOME", "/tmp/agentguard-test");
+        let origin = detect_agent_origin();
+        std::env::remove_var("HERMES_HOME");
+        assert_eq!(origin, Some("hermes".to_string()));
     }
 }

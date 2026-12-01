@@ -28,7 +28,7 @@ fn load_license(explicit: Option<&str>) -> Option<agentguard_core::license::Sign
     }
     None
 }
-use agentguard_core::{benchmark::{run_benchmark, BenchmarkTarget}, hardware, history, report};
+use agentguard_core::{benchmark::{run_benchmark, run_benchmark_paused, BenchmarkTarget}, hardware, history, report};
 use agentguard_providers::adapters::all_adapters;
 use agentguard_providers::{ProviderAdapter, ProviderStatus};
 
@@ -57,6 +57,8 @@ enum Command {
         prompt_tokens: usize,
         #[arg(long, default_value = "128")]
         max_output_tokens: usize,
+        #[arg(long)]
+        pause: bool,
         #[arg(long, default_value = "agentguard.db")]
         db: String,
     },
@@ -118,13 +120,18 @@ async fn main() {
             }
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
         }
-        Command::Bench { host, port, model, prompt_tokens, max_output_tokens, db } => {
+        Command::Bench { host, port, model, prompt_tokens, max_output_tokens, pause, db } => {
             match load_license(None) {
                 Some(l) if agentguard_core::license::feature_allowed(&l, "benchmark_engine") => {}
                 _ => { eprintln!("feature 'benchmark_engine' requires an Advanced license (79 EUR). Run: agentguard license --key <file>"); std::process::exit(1); }
             }
             let target = BenchmarkTarget { provider: "local".into(), host, port, path: "/v1/chat/completions".into(), model };
-            match run_benchmark(&target, prompt_tokens, max_output_tokens, 60_000) {
+            let run_result = if pause {
+                run_benchmark_paused(&target, prompt_tokens, max_output_tokens, 60_000)
+            } else {
+                run_benchmark(&target, prompt_tokens, max_output_tokens, 60_000)
+            };
+            match run_result {
                 Ok(run) => {
                     let pool = history::init_history(&db).await.expect("db init");
                     history::record(&pool, &run).await.expect("record");
