@@ -10,6 +10,7 @@ pub mod rules;
 pub mod update;
 pub mod license;
 pub mod endpoint;
+pub mod tuning;
 pub const VERSION: &str = "0.1.0-alpha";
 
 #[cfg(test)]

@@ -1,0 +1,318 @@
+//! Closed-Loop Tuning Engine.
+//! Basis = bestehendes Setting (fix). Parameter schrittweise ergänzen/entfernen/fein-tunen,
+//! jeweils nachmessen. Übernahme nur bei nachweislich besserer Messung + bestehender Logik-Tests.
+//! Engines: Strata, llama.cpp, Ollama.
+
+use crate::benchmark::{run_benchmark, BenchmarkTarget};
+use std::collections::HashMap;
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineInfo {
+    pub engine: String,          // strata | llama | ollama
+    pub service: String,         // systemd service name
+    pub model: String,
+    pub host: String,
+    pub port: u16,
+    pub params: HashMap<String, String>,
+    pub config_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TuneStep {
+    pub param: String,
+    pub from: String,
+    pub to: String,
+    pub baseline_decode: f64,
+    pub measured_decode: f64,
+    pub improved: bool,
+    pub needle_pass: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TuneResult {
+    pub engine: String,
+    pub baseline_decode: f64,
+    pub baseline_ttft: f64,
+    pub steps: Vec<TuneStep>,
+    pub best_params: HashMap<String, String>,
+    pub applied: bool,
+}
+
+/// Parse a llama.cpp-style cmdline into a param map (flag -> value).
+fn parse_cmdline(cmdline: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    let tokens: Vec<String> = cmdline.split('\0').map(|s| s.to_string()).filter(|s| !s.is_empty()).collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.starts_with('-') {
+            // boolean flag or flag with following value
+            if i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
+                m.insert(t.clone(), tokens[i + 1].clone());
+                i += 2;
+            } else {
+                m.insert(t.clone(), "true".to_string());
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    m
+}
+
+/// Detect the running engine (strata > llama > ollama) read-only.
+pub fn detect_engine() -> EngineInfo {
+    // Strata
+    let strata_active = Command::new("systemctl")
+        .args(["is-active", "strata.service"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
+        .unwrap_or(false);
+    if strata_active {
+        let profile = "/home/fenris/.local/state/strata/launch/q2_0-128k.json";
+        let mut params = HashMap::new();
+        if let Ok(s) = std::fs::read_to_string(profile) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+                if let Some(args) = v["args"].as_array() {
+                    let mut i = 0;
+                    while i < args.len() {
+                        let a = args[i].as_str().unwrap_or("");
+                        if a.starts_with("--") {
+                            if i + 1 < args.len() && !args[i + 1].as_str().unwrap_or("").starts_with("--") {
+                                params.insert(a.to_string(), args[i + 1].as_str().unwrap_or("").to_string());
+                                i += 2;
+                            } else {
+                                params.insert(a.to_string(), "true".to_string());
+                                i += 1;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+        return EngineInfo {
+            engine: "strata".into(),
+            service: "strata.service".into(),
+            model: "qwen3.8-flash-next-q2_0".into(),
+            host: "127.0.0.1".into(),
+            port: 8280,
+            params,
+            config_path: Some(profile.to_string()),
+        };
+    }
+
+    // llama.cpp: find a running llama-server process
+    let out = Command::new("ps").args(["-eo", "pid,comm,cmd"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("llama-server") {
+            let pid: u32 = line.trim().split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+            let cmdline = std::fs::read_to_string(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
+            let params = parse_cmdline(&cmdline);
+            let port = params.get("--port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(8080);
+            let model = params.get("-m").cloned().unwrap_or_default();
+            return EngineInfo {
+                engine: "llama".into(),
+                service: "llama-server".into(),
+                model,
+                host: "127.0.0.1".into(),
+                port,
+                params,
+                config_path: None,
+            };
+        }
+    }
+
+    EngineInfo {
+        engine: "none".into(),
+        service: "".into(),
+        model: "".into(),
+        host: "127.0.0.1".into(),
+        port: 0,
+        params: HashMap::new(),
+        config_path: None,
+    }
+}
+
+/// Needle-in-a-Haystack correctness test against the endpoint.
+pub fn needle_test(host: &str, port: u16, model: &str) -> bool {
+    let secret = "ZEBRA";
+    let filler = "The quick brown fox jumps over the lazy dog. ".repeat(80);
+    let prompt = format!("Secret token: {}. {} What is the secret token? Answer with just the token.", secret, filler);
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 20,
+    });
+    match crate::http::http_post_json(host, port, "/v1/chat/completions", &body.to_string(), 30_000) {
+        Ok(resp) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp.body) {
+                let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+                return content.contains(secret);
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Simple logic/arithmetic test.
+pub fn logic_test(host: &str, port: u16, model: &str) -> bool {
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "What is 10 + 5? Answer with only the number."}],
+        "max_tokens": 20,
+    });
+    match crate::http::http_post_json(host, port, "/v1/chat/completions", &body.to_string(), 30_000) {
+        Ok(resp) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp.body) {
+                let content = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+                return content.contains("15");
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Run the closed-loop tuning for a llama.cpp instance we control.
+/// `base_params` is the fixed basis; `candidates` lists params to try with values.
+pub fn tune_llama(
+    model: &str,
+    port: u16,
+    base_params: &HashMap<String, String>,
+    candidates: &HashMap<String, Vec<String>>,
+    prompt_tokens: usize,
+    max_output: usize,
+) -> TuneResult {
+    let spawn = |params: &HashMap<String, String>| -> std::process::Child {
+        let mut cmd = Command::new("llama-server");
+        cmd.arg("-m").arg(model);
+        cmd.arg("--host").arg("127.0.0.1").arg("--port").arg(port.to_string());
+        for (k, v) in params {
+            if v == "true" {
+                cmd.arg(k);
+            } else {
+                cmd.arg(k).arg(v);
+            }
+        }
+        cmd.spawn().expect("spawn llama-server")
+    };
+    let wait_ready = || {
+        for _ in 0..120 {
+            if let Ok(r) = crate::http::http_get("127.0.0.1", port, "/v1/models", 2000) {
+                if r.status == 200 { return true; }
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        false
+    };
+    let measure = |params: &HashMap<String, String>| -> (f64, f64, bool, bool) {
+        let child = spawn(params);
+        wait_ready();
+        let target = BenchmarkTarget { provider: "llama".into(), host: "127.0.0.1".into(), port, path: "/v1/chat/completions".into(), model: model.into() };
+        let run = run_benchmark(&target, prompt_tokens, max_output, 60_000);
+        let needle = needle_test("127.0.0.1", port, model);
+        let logic = logic_test("127.0.0.1", port, model);
+        let mut child = child;
+        child.kill(); child.wait();
+        match run {
+            Ok(r) => (r.decode_tps.unwrap_or(0.0), r.ttft_ms.unwrap_or(0.0), needle, logic),
+            Err(_) => (0.0, 0.0, false, false),
+        }
+    };
+
+    let (base_decode, base_ttft, _, _) = measure(base_params);
+    let mut current = base_params.clone();
+    let mut steps = Vec::new();
+
+    for (param, values) in candidates {
+        let mut best_val = current.get(param).cloned();
+        let mut best_score = base_decode;
+        for v in values {
+            if best_val.as_ref() == Some(&v) { continue; }
+            let mut trial = current.clone();
+            trial.insert(param.clone(), v.clone());
+            let (d, _, needle, logic) = measure(&trial);
+            let improved = needle && logic && d > best_score;
+            steps.push(TuneStep {
+                param: param.clone(),
+                from: best_val.clone().unwrap_or_default(),
+                to: v.clone(),
+                baseline_decode: best_score,
+                measured_decode: d,
+                improved,
+                needle_pass: needle,
+            });
+            if improved {
+                best_score = d;
+                best_val = Some(v.clone());
+            }
+        }
+        if let Some(bv) = best_val {
+            current.insert(param.clone(), bv);
+        }
+    }
+
+    TuneResult {
+        engine: "llama".into(),
+        baseline_decode: base_decode,
+        baseline_ttft: base_ttft,
+        steps,
+        best_params: current,
+        applied: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn parse_cmdline_flags() {
+        let cmd = "llama-server\0-m\0model.gguf\0--ctx-size\04096\0-ngl\099\0--no-mmap\0";
+        let m = parse_cmdline(cmd);
+        assert_eq!(m.get("-m"), Some(&"model.gguf".to_string()));
+        assert_eq!(m.get("--ctx-size"), Some(&"4096".to_string()));
+        assert_eq!(m.get("--no-mmap"), Some(&"true".to_string()));
+    }
+
+    fn mock_server(content: &str) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = format!("{{\"choices\":[{{\"message\":{{\"content\":\"{}\"}}}}]}}", content);
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}", body).as_bytes()).unwrap();
+        });
+        port
+    }
+
+    #[test]
+    fn needle_test_passes_on_correct_token() {
+        let port = mock_server("ZEBRA ist das Token");
+        assert!(needle_test("127.0.0.1", port, "x"));
+    }
+
+    #[test]
+    fn logic_test_passes_on_correct_number() {
+        let port = mock_server("15");
+        assert!(logic_test("127.0.0.1", port, "x"));
+    }
+
+    #[test]
+    fn logic_test_fails_on_wrong_answer() {
+        let port = mock_server("42");
+        assert!(!logic_test("127.0.0.1", port, "x"));
+    }
+}

@@ -28,6 +28,7 @@ const SETTINGS: &str = include_str!("../assets/settings.html");
 const RELEASE_PREVIEW: &str = include_str!("../../../release/preview.html");
 const STYLE: &str = include_str!("../assets/style.css");
 const I18N: &str = include_str!("../assets/i18n.js");
+const TUNING: &str = include_str!("../assets/tuning.html");
 
 fn board_path() -> String {
     std::env::var("AGENTGUARD_KANBAN").unwrap_or_else(|_| {
@@ -166,7 +167,7 @@ async fn api_kanban() -> Response {
             Ok(board) => Json(board).into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid board json: {e}")).into_response(),
         },
-        Err(_) => (StatusCode::OK, "[]").into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, format!("kanban board not found: {e}")).into_response(),
     }
 }
 
@@ -311,6 +312,50 @@ async fn mock_chat() -> Response {
         .unwrap()
 }
 
+async fn api_engine() -> Response {
+    Json(agentguard_core::tuning::detect_engine()).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct TuneReq {
+    model: String,
+    port: u16,
+    #[serde(default = "default_ctx")]
+    ctx: usize,
+    #[serde(default = "default_ngl")]
+    ngl: u32,
+    #[serde(default = "default_prompt")]
+    prompt_tokens: usize,
+    #[serde(default = "default_output")]
+    max_output: usize,
+}
+fn default_ctx() -> usize { 4096 }
+fn default_ngl() -> u32 { 99 }
+
+async fn api_tune(Json(req): Json<TuneReq>) -> Response {
+    let model = req.model.clone();
+    let port = req.port;
+    let ctx = req.ctx;
+    let ngl = req.ngl;
+    let pt = req.prompt_tokens;
+    let mo = req.max_output;
+    let handle = tokio::task::spawn_blocking(move || {
+        let mut base = std::collections::HashMap::new();
+        base.insert("-m".to_string(), model.clone());
+        base.insert("--ctx-size".to_string(), ctx.to_string());
+        base.insert("-ngl".to_string(), ngl.to_string());
+        let mut candidates = std::collections::HashMap::new();
+        candidates.insert("--ctx-size".to_string(), vec!["2048".into(), "8192".into()]);
+        candidates.insert("--cache-type-k".to_string(), vec!["q8_0".into(), "f16".into()]);
+        candidates.insert("--cache-type-v".to_string(), vec!["q8_0".into(), "f16".into()]);
+        agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, pt, mo)
+    }).await;
+    match handle {
+        Ok(res) => Json(serde_json::to_value(res).unwrap()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("{e}")}))).into_response(),
+    }
+}
+
 fn app() -> Router {
     Router::new()
         .route("/", get(|| async { Html(INDEX) }))
@@ -319,6 +364,7 @@ fn app() -> Router {
         .route("/kanban", get(|| async { Html(KANBAN) }))
         .route("/models", get(|| async { Html(MODELS) }))
         .route("/optimize", get(|| async { Html(OPTIMIZE) }))
+        .route("/tuning", get(|| async { Html(TUNING) }))
         .route("/monitor", get(|| async { Html(MONITOR) }))
         .route("/backup", get(|| async { Html(BACKUP) }))
         .route("/security", get(|| async { Html(SECURITY) }))
@@ -338,6 +384,8 @@ fn app() -> Router {
         .route("/api/calculate", post(api_calculate))
         .route("/api/benchmarks", get(api_benchmarks))
         .route("/api/benchmark/run", post(api_benchmark_run))
+        .route("/api/engine", get(api_engine))
+        .route("/api/tune", post(api_tune))
         .route("/api/export.json", get(|| api_export("json".into())))
         .route("/api/export.html", get(|| api_export("html".into())))
         .route("/api/export.md", get(|| api_export("markdown".into())))

@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentGuard — Tuning</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">AgentGuard <span class="version">v0.5.0-dev</span></div>
+    <nav>
+      <a href="/">Overview</a>
+      <a href="/infra">Infrastructure</a>
+      <a href="/providers">Providers</a>
+      <a href="/models">Models</a>
+      <a href="/benchmarks">Benchmarks</a>
+      <a href="/optimize">Optimize</a>
+      <a href="/tuning" class="active">Tuning</a>
+      <a href="/monitor">Monitor</a>
+      <a href="/backup">Backup</a>
+      <a href="/security">Security</a>
+      <a href="/license">License</a>
+      <a href="/updates">Updates</a>
+      <a href="/settings">Settings</a>
+      <a href="/kanban">Kanban</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Closed-Loop Tuning</h1>
+    <p class="hint">Basis = bestehendes Setting (fix). Parameter werden schrittweise ergänzt/entfernt/fein-getunt und jeweils gemessen. Übernahme nur, wenn Decode nachweislich besser ist UND Needle- und Logik-Tests bestehen.</p>
+
+    <section class="card">
+      <h2>1. Erkennung</h2>
+      <div id="engine">Erkennung läuft…</div>
+    </section>
+
+    <section class="card">
+      <h2>2. Tuning-Loop ausführen</h2>
+      <form id="tuneform">
+        <label>Modell <input id="model" value="/home/fenris/.hermes/cache/scratch/qwen2.5-1.5b-q4k.gguf"></label>
+        <label>Port <input id="port" value="8284"></label>
+        <label>Context <input id="ctx" value="4096"></label>
+        <label>NGL <input id="ngl" value="99"></label>
+        <button type="submit">Tuning starten</button>
+      </form>
+      <div id="status"></div>
+    </section>
+
+    <section class="card">
+      <h2>3. Ergebnisse</h2>
+      <div id="results"></div>
+    </section>
+  </main>
+  <footer>Tuning misst real. Jeder Schritt enthält Decode-Vorher/Nachher + Needle/Logik-Status.</footer>
+  <script>
+    fetch('/api/engine').then(r => r.json()).then(e => {
+      const params = Object.entries(e.params || {}).map(([k,v]) => `<code>${k}=${v}</code>`).join(' ');
+      document.getElementById('engine').innerHTML =
+        `<p><strong>Engine:</strong> ${e.engine} | <strong>Service:</strong> ${e.service} | <strong>Modell:</strong> ${e.model} | <strong>Port:</strong> ${e.port}</p>` +
+        `<p><strong>Parameter:</strong> ${params || '—'}</p>`;
+      if (e.model) document.getElementById('model').value = e.model;
+      if (e.port) document.getElementById('port').value = e.port;
+    });
+
+    document.getElementById('tuneform').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      document.getElementById('status').textContent = 'Tuning läuft (mehrere Messungen)…';
+      const body = {
+        model: document.getElementById('model').value,
+        port: parseInt(document.getElementById('port').value, 10),
+        ctx: parseInt(document.getElementById('ctx').value, 10),
+        ngl: parseInt(document.getElementById('ngl').value, 10),
+        prompt_tokens: 600,
+        max_output: 120,
+      };
+      const r = await fetch('/api/tune', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+      const d = await r.json();
+      document.getElementById('status').textContent = `Baseline: ${d.baseline_decode.toFixed(1)} tok/s (TTFT ${d.baseline_ttft.toFixed(0)} ms)`;
+      let rows = d.steps.map(s => `<tr><td>${s.param}</td><td>${s.from || '—'} → ${s.to}</td><td>${s.measured_decode.toFixed(1)}</td><td>${s.improved ? '✓ übernommen' : '✗'}</td><td>${s.needle_pass ? '✓' : '✗'}</td></tr>`).join('');
+      const best = Object.entries(d.best_params).map(([k,v]) => `<code>${k}=${v}</code>`).join(' ');
+      document.getElementById('results').innerHTML =
+        `<table><thead><tr><th>Parameter</th><th>Änderung</th><th>Decode tok/s</th><th>Übernahme</th><th>Needle</th></tr></thead><tbody>${rows}</tbody></table>` +
+        `<p><strong>Beste Parameter:</strong> ${best}</p>`;
+    });
+  </script>
+</body>
+</html>
