@@ -9,9 +9,10 @@ const TRUSTED_LICENSE_KEY: &str = "e43db3df630c99f71124df582199078ea1f10770c81ef
 /// Updater-Signatur-Schlüssel (VPS) — fest eingebettet, kein TOFU.
 const DEFAULT_UPDATER_KEY: &str = "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61";
 
-fn load_license() -> Option<agentguard_core::license::SignedLicense> {
+fn load_license(explicit: Option<&str>) -> Option<agentguard_core::license::SignedLicense> {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut paths = Vec::new();
+    if let Some(p) = explicit { paths.push(p.to_string()); }
     if let Ok(p) = std::env::var("AGENTGUARD_LICENSE") { paths.push(p); }
     paths.push("license.json".into());
     paths.push(format!("{home}/.agentguard/license.json"));
@@ -118,7 +119,7 @@ async fn main() {
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
         }
         Command::Bench { host, port, model, prompt_tokens, max_output_tokens, db } => {
-            match load_license() {
+            match load_license(None) {
                 Some(l) if agentguard_core::license::feature_allowed(&l, "benchmark_engine") => {}
                 _ => { eprintln!("feature 'benchmark_engine' requires an Advanced license (79 EUR). Run: agentguard license --key <file>"); std::process::exit(1); }
             }
@@ -156,7 +157,7 @@ async fn main() {
             println!("public key for verification: {}", signer.verifying_key().to_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
         }
         Command::License { key } => {
-            match load_license() {
+            match load_license(Some(&key)) {
                 Some(l) => {
                     println!("license valid: tier {}, features: {:?}", l.license.tier, agentguard_core::license::features_for(&l.license.tier));
                 }
