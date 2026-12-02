@@ -262,8 +262,12 @@ async fn main() {
                 let mut base = std::collections::HashMap::new();
                 base.insert("num_ctx".to_string(), ctx.to_string());
                 let mut candidates = std::collections::HashMap::new();
-                for p in agentguard_core::params::params_for("ollama") {
-                    candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+                let all_ollama: Vec<agentguard_core::params::Param> = agentguard_core::params::params_for("ollama");
+                let quick_ollama: &[&str] = &["num_ctx", "num_gpu", "num_batch", "temperature"];
+                for p in all_ollama {
+                    if full || quick_ollama.contains(&p.flag) {
+                        candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+                    }
                 }
                 let res = agentguard_core::tuning::tune_ollama(&model, "127.0.0.1", 11434, &base, &candidates, passes);
                 if let Some(svc) = &service {
@@ -296,8 +300,12 @@ async fn main() {
                 base.insert(k.clone(), v.clone());
             }
             let mut candidates = std::collections::HashMap::new();
-            for p in agentguard_core::params::params_for("llama.cpp") {
-                candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+            let all_llama: Vec<agentguard_core::params::Param> = agentguard_core::params::params_for("llama.cpp");
+            let quick_llama: &[&str] = &["--cache-type-v", "--cache-type-k", "-fa", "--ctx-size", "--n-gpu-layers", "--temperature"];
+            for p in all_llama {
+                if full || quick_llama.contains(&p.flag) {
+                    candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+                }
             }
             let res = agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, prompt_tokens, max_output, &gpu, passes);
             if let Some(svc) = &service {
