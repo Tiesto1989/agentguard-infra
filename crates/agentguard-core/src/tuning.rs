@@ -191,11 +191,15 @@ pub fn tune_llama(
     candidates: &HashMap<String, Vec<String>>,
     prompt_tokens: usize,
     max_output: usize,
+    gpu: &str,
 ) -> TuneResult {
     let spawn = |params: &HashMap<String, String>| -> std::process::Child {
         let mut cmd = Command::new("llama-server");
         cmd.arg("-m").arg(model);
         cmd.arg("--host").arg("127.0.0.1").arg("--port").arg(port.to_string());
+        // Pin the sweep to a specific GPU so it never drifts off the target card.
+        cmd.env("CUDA_VISIBLE_DEVICES", gpu);
+        cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
         for (k, v) in params {
             if v == "true" {
                 cmd.arg(k);

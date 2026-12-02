@@ -345,10 +345,14 @@ async fn api_tune(Json(req): Json<TuneReq>) -> Response {
         base.insert("--ctx-size".to_string(), ctx.to_string());
         base.insert("-ngl".to_string(), ngl.to_string());
         let mut candidates = std::collections::HashMap::new();
-        candidates.insert("--ctx-size".to_string(), vec!["2048".into(), "8192".into()]);
-        candidates.insert("--cache-type-k".to_string(), vec!["q8_0".into(), "f16".into()]);
-        candidates.insert("--cache-type-v".to_string(), vec!["q8_0".into(), "f16".into()]);
-        agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, pt, mo)
+        for p in agentguard_core::params::params_for("llama.cpp") {
+            candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+        }
+        let keep: std::collections::HashMap<String, Vec<String>> = candidates
+            .into_iter()
+            .filter(|(k, _)| k == "--cache-type-v" || k == "--cache-type-k" || k == "-fa" || k == "--ctx-size")
+            .collect();
+        agentguard_core::tuning::tune_llama(&model, port, &base, &keep, pt, mo, "1")
     }).await;
     match handle {
         Ok(res) => Json(serde_json::to_value(res).unwrap()).into_response(),

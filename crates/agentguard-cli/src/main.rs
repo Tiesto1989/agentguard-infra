@@ -85,7 +85,7 @@ enum Command {
     },
     /// Closed-loop tuning: fixed basis, stepwise param changes, measure, keep improvements
     Tune {
-        #[arg(long, default_value = "/home/fenris/.hermes/cache/scratch/qwen2.5-1.5b-q4k.gguf")]
+        #[arg(long, default_value = "/home/fenris/models/vision/Qwen3-VL-4B-Instruct-Q6_K.gguf")]
         model: String,
         #[arg(long, default_value = "8284")]
         port: u16,
@@ -97,6 +97,8 @@ enum Command {
         prompt_tokens: usize,
         #[arg(long, default_value = "200")]
         max_output: usize,
+        #[arg(long, default_value = "1")]
+        gpu: String,
     },
     /// Export combined report
     Report {
@@ -198,7 +200,7 @@ async fn main() {
                 Err(e) => eprintln!("baseline failed: {e}"),
             }
         }
-        Command::Tune { model, port, ctx, ngl, prompt_tokens, max_output } => {
+        Command::Tune { model, port, ctx, ngl, prompt_tokens, max_output, gpu } => {
             match load_license(None) {
                 Some(l) if agentguard_core::license::feature_allowed(&l, "auto_optimization") => {}
                 _ => { eprintln!("feature 'auto_optimization' requires a Pro license (129 EUR). Run: agentguard license --key <file>"); std::process::exit(1); }
@@ -214,9 +216,15 @@ async fn main() {
             // Bound the sweep: keep the highest-impact params for a quick run.
             let keep: std::collections::HashMap<String, Vec<String>> = candidates
                 .into_iter()
-                .filter(|(k, _)| k == "--cache-type-v" || k == "--cache-type-k" || k == "--flash-attn" || k == "--ctx-size")
+                .filter(|(k, _)| k == "--cache-type-v" || k == "--cache-type-k" || k == "-fa" || k == "--ctx-size")
                 .collect();
-            let res = agentguard_core::tuning::tune_llama(&model, port, &base, &keep, prompt_tokens, max_output);
+            // Condition: the reference sweep must stay pinned to GPU 1 (the 2060),
+            // never drift onto GPU 0 where Strata runs.
+            if gpu != "1" {
+                eprintln!("tune reference must run on GPU 1 (got --gpu {gpu}). Refusing to drift off GPU 1.");
+                std::process::exit(1);
+            }
+            let res = agentguard_core::tuning::tune_llama(&model, port, &base, &keep, prompt_tokens, max_output, &gpu);
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
         }
         Command::LicenseIssue { tier, device, key_file, days } => {

@@ -16,7 +16,7 @@ pub fn llama_params() -> Vec<Param> {
         Param { flag: "--ctx-size", meaning: "Context window size in tokens. Larger = more KV memory, slower per token if VRAM-bound.", value_type: "int", candidates: vec!["4096", "8192", "16384", "32768"] },
         Param { flag: "--cache-type-k", meaning: "KV cache type for keys: q8_0, q4_0, f16, bf16. Lower precision = less VRAM, more speed, less accuracy.", value_type: "enum", candidates: vec!["f16", "q8_0", "q4_0"] },
         Param { flag: "--cache-type-v", meaning: "KV cache type for values. q4_0/q8_0 save VRAM and speed up decode at a small accuracy cost.", value_type: "enum", candidates: vec!["f16", "q8_0", "q4_0"] },
-        Param { flag: "--flash-attn", meaning: "Enable Flash Attention. Faster and lower memory for long contexts.", value_type: "bool", candidates: vec!["true", "false"] },
+        Param { flag: "-fa", meaning: "Flash Attention (-fa on/off). Faster and lower memory for long contexts.", value_type: "enum", candidates: vec!["on", "off"] },
         Param { flag: "--batch-size", meaning: "Logical batch size for prompt processing (tokens per batch). Larger = faster prefill.", value_type: "int", candidates: vec!["512", "1024", "2048", "4096"] },
         Param { flag: "--ubatch-size", meaning: "Physical batch size (tokens processed per forward pass). Must be <= batch-size.", value_type: "int", candidates: vec!["128", "256", "512"] },
         Param { flag: "--threads", meaning: "CPU threads for inference. More = faster on CPU-bound work.", value_type: "int", candidates: vec!["4", "8", "16"] },
