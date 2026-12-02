@@ -143,7 +143,21 @@ pub fn http_post_json(host: &str, port: u16, path: &str, json_body: &str, timeou
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    Ok(HttpResponse { status, body: body.to_string() })
+    Ok(HttpResponse { status, body: if head.to_lowercase().contains("transfer-encoding: chunked") { decode_chunked(body) } else { body.to_string() } })
+}
+
+fn decode_chunked(mut body: &str) -> String {
+    let mut out = String::new();
+    loop {
+        let line_end = match body.find("\r\n") { Some(i) => i, None => break };
+        let size = match usize::from_str_radix(body[..line_end].trim(), 16) { Ok(s) => s, Err(_) => break };
+        if size == 0 { break; }
+        let start = line_end + 2;
+        if start + size > body.len() { out.push_str(&body[start..]); break; }
+        out.push_str(&body[start..start + size]);
+        body = &body[start + size + 2..];
+    }
+    out
 }
 
 /// POST mit SSE-Streaming: liefert (status, Token-Ankunftszeiten, Rohbody).

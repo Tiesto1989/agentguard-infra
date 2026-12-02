@@ -198,6 +198,192 @@ pub fn service_for_pid(pid: u32) -> Option<String> {
     None
 }
 
+/// Measure decode tok/s for an ollama request with given options.
+fn ollama_measure_decode(host: &str, port: u16, model: &str, opts: &HashMap<String, String>) -> f64 {
+    let mut o = serde_json::Map::new();
+    for (k, v) in opts {
+        if let Ok(n) = v.parse::<i64>() { o.insert(k.clone(), serde_json::Value::Number(serde_json::Number::from(n))); }
+        else if let Ok(f) = v.parse::<f64>() { o.insert(k.clone(), serde_json::Value::from(f)); }
+        else { o.insert(k.clone(), serde_json::Value::from(v.clone())); }
+    }
+    let filler = "The quick brown fox jumps over the lazy dog. ".repeat(40);
+    let body = serde_json::json!({ "model": model, "prompt": filler, "options": o, "stream": false });
+    match crate::http::http_post_json(host, port, "/api/generate", &body.to_string(), 60_000) {
+        Ok(resp) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp.body) {
+                let eval = v["eval_count"].as_i64().unwrap_or(0);
+                let dur = v["eval_duration"].as_i64().unwrap_or(0);
+                if dur > 0 { return eval as f64 / (dur as f64 / 1e9); }
+            }
+            0.0
+        }
+        Err(_) => 0.0,
+    }
+}
+
+fn ollama_needle(host: &str, port: u16, model: &str) -> bool {
+    let secret = "ZEBRA";
+    let filler = "The quick brown fox jumps over the lazy dog. ".repeat(80);
+    let prompt = format!("Secret token: {}. {} What is the secret token? Answer with just the token.", secret, filler);
+    let body = serde_json::json!({ "model": model, "prompt": prompt, "stream": false });
+    match crate::http::http_post_json(host, port, "/api/generate", &body.to_string(), 60_000) {
+        Ok(resp) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp.body) {
+                return v["response"].as_str().unwrap_or("").contains(secret);
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn ollama_logic(host: &str, port: u16, model: &str) -> bool {
+    let body = serde_json::json!({ "model": model, "prompt": "What is 10 + 5? Answer with only the number.", "stream": false });
+    match crate::http::http_post_json(host, port, "/api/generate", &body.to_string(), 60_000) {
+        Ok(resp) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp.body) {
+                return v["response"].as_str().unwrap_or("").contains("15");
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Closed-loop tuning for ollama: same registry, same multi-pass hill climbing.
+pub fn tune_ollama(
+    model: &str,
+    host: &str,
+    port: u16,
+    base: &HashMap<String, String>,
+    candidates: &HashMap<String, Vec<String>>,
+    max_passes: usize,
+) -> TuneResult {
+    let measure = |opts: &HashMap<String, String>| -> (f64, bool, bool) {
+        let d = ollama_measure_decode(host, port, model, opts);
+        let n = ollama_needle(host, port, model);
+        let l = ollama_logic(host, port, model);
+        (d, n, l)
+    };
+    let (base_decode, _, _) = measure(base);
+    let mut current = base.clone();
+    let mut best_decode = base_decode;
+    let mut steps = Vec::new();
+    for _ in 0..max_passes {
+        let mut improved_this_pass = false;
+        for (param, values) in candidates {
+            for v in values {
+                if current.get(param).map(|c| c == v).unwrap_or(false) { continue; }
+                let mut trial = current.clone();
+                trial.insert(param.clone(), v.clone());
+                let (d, needle, logic) = measure(&trial);
+                let improved = needle && logic && d > best_decode;
+                steps.push(TuneStep {
+                    param: param.clone(),
+                    from: current.get(param).cloned().unwrap_or_default(),
+                    to: v.clone(),
+                    baseline_decode: best_decode,
+                    measured_decode: d,
+                    improved,
+                    needle_pass: needle,
+                });
+                if improved { best_decode = d; current = trial; improved_this_pass = true; }
+            }
+        }
+        if !improved_this_pass { break; }
+    }
+    TuneResult { engine: "ollama".into(), baseline_decode: base_decode, baseline_ttft: 0.0, steps, best_params: current, applied: false }
+}
+
+/// Closed-loop tuning for Strata: edit the profile args, restart the service,
+/// measure, keep improvements. Original profile is backed up and restored.
+pub fn tune_strata(
+    profile_path: &str,
+    host: &str,
+    port: u16,
+    model: &str,
+    candidates: &HashMap<String, Vec<String>>,
+    prompt_tokens: usize,
+    max_output: usize,
+    max_passes: usize,
+) -> TuneResult {
+    let original = std::fs::read_to_string(profile_path).unwrap_or_default();
+    let parse_args = |json: &str| -> Vec<String> {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+            if let Some(a) = v["args"].as_array() {
+                return a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect();
+            }
+        }
+        Vec::new()
+    };
+    let set_arg = |args: &mut Vec<String>, flag: &str, value: &str| {
+        if let Some(pos) = args.iter().position(|a| a == flag) {
+            if pos + 1 < args.len() { args[pos + 1] = value.to_string(); }
+            else { args.push(value.to_string()); }
+        } else {
+            args.push(flag.to_string());
+            args.push(value.to_string());
+        }
+    };
+    let apply_and_restart = |args: &Vec<String>| {
+        let mut obj: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        obj.insert("exe".to_string(), serde_json::Value::from("component:strata-engine"));
+        obj.insert("args".to_string(), serde_json::Value::from(args.clone()));
+        std::fs::write(profile_path, serde_json::to_string(&obj).unwrap()).ok();
+        let _ = Command::new("sudo").args(["systemctl", "restart", "strata.service"]).output();
+        // wait for readiness
+        for _ in 0..120 {
+            if let Ok(r) = crate::http::http_get(host, port, "/v1/models", 3000) {
+                if r.status == 200 { return true; }
+            }
+            thread::sleep(Duration::from_millis(1000));
+        }
+        false
+    };
+    let measure = |args: &Vec<String>| -> (f64, bool, bool) {
+        if !apply_and_restart(args) { return (0.0, false, false); }
+        let target = BenchmarkTarget { provider: "strata".into(), host: host.into(), port, path: "/v1/chat/completions".into(), model: model.into() };
+        let run = run_benchmark(&target, prompt_tokens, max_output, 90_000);
+        let needle = needle_test(host, port, model);
+        let logic = logic_test(host, port, model);
+        let d = match run { Ok(r) => r.decode_tps.unwrap_or(0.0), Err(_) => 0.0 };
+        (d, needle, logic)
+    };
+
+    let base_args = parse_args(&original);
+    let (base_decode, _, _) = measure(&base_args);
+    let mut current = base_args.clone();
+    let mut best_decode = base_decode;
+    let mut steps = Vec::new();
+    for _ in 0..max_passes {
+        let mut improved_this_pass = false;
+        for (param, values) in candidates {
+            for v in values {
+                let mut trial = current.clone();
+                set_arg(&mut trial, param, v);
+                if trial == current { continue; }
+                let (d, needle, logic) = measure(&trial);
+                let improved = needle && logic && d > best_decode;
+                steps.push(TuneStep { param: param.clone(), from: String::new(), to: v.clone(), baseline_decode: best_decode, measured_decode: d, improved, needle_pass: needle });
+                if improved { best_decode = d; current = trial; improved_this_pass = true; }
+            }
+        }
+        if !improved_this_pass { break; }
+    }
+    // restore original profile and restart
+    std::fs::write(profile_path, &original).ok();
+    let _ = Command::new("sudo").args(["systemctl", "restart", "strata.service"]).output();
+    let mut bp = HashMap::new();
+    let mut i = 0;
+    while i < current.len() {
+        if current[i].starts_with('-') {
+            bp.insert(current[i].clone(), current.get(i + 1).cloned().unwrap_or_else(|| "true".to_string()));
+            i += 2;
+        } else { i += 1; }
+    }
+    TuneResult { engine: "strata".into(), baseline_decode: base_decode, baseline_ttft: 0.0, steps, best_params: bp, applied: false }
+}
+
 /// Needle-in-a-Haystack correctness test against the endpoint.
 pub fn needle_test(host: &str, port: u16, model: &str) -> bool {
     let secret = "ZEBRA";
@@ -261,6 +447,11 @@ pub fn tune_llama(
         for (k, v) in params {
             if v == "true" {
                 cmd.arg(k);
+            } else if v == "false" {
+                // boolean negation: --flag -> --no-flag
+                if k.starts_with("--") {
+                    cmd.arg(format!("--no-{}", k.trim_start_matches("--")));
+                }
             } else {
                 cmd.arg(k).arg(v);
             }
