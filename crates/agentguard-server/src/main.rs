@@ -328,9 +328,18 @@ struct TuneReq {
     prompt_tokens: usize,
     #[serde(default = "default_output")]
     max_output: usize,
+    #[serde(default = "default_mode")]
+    mode: String,
+    #[serde(default)]
+    engine: String,
+    #[serde(default)]
+    apply: bool,
+    #[serde(default)]
+    rollback: bool,
 }
 fn default_ctx() -> usize { 4096 }
 fn default_ngl() -> u32 { 99 }
+fn default_mode() -> String { "standard".into() }
 
 async fn api_tune(Json(req): Json<TuneReq>) -> Response {
     let model = req.model.clone();
@@ -339,25 +348,73 @@ async fn api_tune(Json(req): Json<TuneReq>) -> Response {
     let ngl = req.ngl;
     let pt = req.prompt_tokens;
     let mo = req.max_output;
+    let mode = req.mode;
+    let engine = req.engine;
+    let apply = req.apply;
+    let rollback = req.rollback;
     let handle = tokio::task::spawn_blocking(move || {
-        let engine = agentguard_core::tuning::detect_llama();
-        let model = if model.is_empty() { engine.model.clone() } else { model.clone() };
+        if engine == "strata" || engine.is_empty() && port == 8280 {
+            let info = agentguard_core::tuning::detect_engine();
+            let profile = info.config_path.clone().unwrap_or_default();
+            if profile.is_empty() {
+                return serde_json::json!({"error": "no strata profile found"});
+            }
+            if rollback {
+                let ok = agentguard_core::tuning::rollback_strata(&profile, "127.0.0.1", 8280);
+                return serde_json::json!({"rolled_back": ok});
+            }
+            let candidates = agentguard_core::params::candidates_for(&mode, "strata");
+            let res = agentguard_core::tuning::tune_strata(&profile, "127.0.0.1", 8280, &info.model, &candidates, pt, mo, 2, apply);
+            return serde_json::to_value(&res).unwrap();
+        }
+        if engine == "ollama" {
+            let pid = agentguard_core::tuning::running_llama_pid();
+            let service = agentguard_core::tuning::service_for_pid(pid);
+            if let Some(svc) = &service {
+                let _ = std::process::Command::new("sudo").args(["systemctl", "stop", svc]).output();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            let model = if model.is_empty() { "qwen2.5:3b".to_string() } else { model.clone() };
+            let mut base = std::collections::HashMap::new();
+            base.insert("num_ctx".to_string(), ctx.to_string());
+            let candidates = agentguard_core::params::candidates_for(&mode, "ollama");
+            let res = agentguard_core::tuning::tune_ollama(&model, "127.0.0.1", 11434, &base, &candidates, 2);
+            if let Some(svc) = &service {
+                let _ = std::process::Command::new("sudo").args(["systemctl", "start", svc]).output();
+            }
+            return serde_json::to_value(&res).unwrap();
+        }
+        // llama.cpp (default)
+        let engine_info = agentguard_core::tuning::detect_llama();
+        let model = if model.is_empty() { engine_info.model.clone() } else { model.clone() };
+        if model.is_empty() {
+            return serde_json::json!({"error": "no running llama instance found"});
+        }
+        let pid = agentguard_core::tuning::running_llama_pid();
+        let service = agentguard_core::tuning::service_for_pid(pid);
+        if let Some(svc) = &service {
+            eprintln!("stopping detected service {svc} (pid {pid}) for a clean sweep");
+            let _ = std::process::Command::new("sudo").args(["systemctl", "stop", svc]).output();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
         let mut base = std::collections::HashMap::new();
         base.insert("-m".to_string(), model.clone());
         base.insert("--ctx-size".to_string(), ctx.to_string());
         base.insert("-ngl".to_string(), ngl.to_string());
-        for (k, v) in &engine.params {
+        for (k, v) in &engine_info.params {
             if k == "-m" || k == "--port" || k == "--host" { continue; }
             base.insert(k.clone(), v.clone());
         }
-        let mut candidates = std::collections::HashMap::new();
-        for p in agentguard_core::params::params_for("llama.cpp") {
-            candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+        let candidates = agentguard_core::params::candidates_for(&mode, "llama.cpp");
+        let res = agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, pt, mo, "1", 2);
+        if let Some(svc) = &service {
+            eprintln!("restoring service {svc}");
+            let _ = std::process::Command::new("sudo").args(["systemctl", "start", svc]).output();
         }
-        agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, pt, mo, "1", 2)
+        serde_json::to_value(&res).unwrap()
     }).await;
     match handle {
-        Ok(res) => Json(serde_json::to_value(res).unwrap()).into_response(),
+        Ok(res) => Json(res).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("{e}")}))).into_response(),
     }
 }

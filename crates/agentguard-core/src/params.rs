@@ -10,6 +10,8 @@ pub struct Param {
     pub candidates: Vec<&'static str>,
 }
 
+use std::collections::HashMap;
+
 pub fn llama_params() -> Vec<Param> {
     vec![
         Param { flag: "--n-gpu-layers", meaning: "Number of model layers to offload to the GPU (0 = CPU only).", value_type: "int", candidates: vec!["0", "12", "24", "48"] },
@@ -89,4 +91,50 @@ mod tests {
         let kv = sp.iter().find(|p| p.flag == "--kv").unwrap();
         assert!(kv.candidates.contains(&"k8v4"));
     }
+
+    #[test]
+    fn candidates_for_modes() {
+        let fast = candidates_for("fast", "llama.cpp");
+        assert!(fast.len() <= 3, "fast should be small, got {}", fast.len());
+        let full = candidates_for("full", "llama.cpp");
+        assert!(!full.is_empty());
+        let standard = candidates_for("standard", "ollama");
+        assert!(standard.contains_key("num_ctx"));
+    }
+}
+
+pub fn candidates_for(mode: &str, engine: &str) -> HashMap<String, Vec<String>> {
+    let all = params_for(engine);
+    let quick_flags: &[&str] = match engine {
+        "llama.cpp" => &["--cache-type-v", "--cache-type-k", "-fa", "--ctx-size", "--n-gpu-layers", "--temperature"],
+        "ollama" => &["num_ctx", "num_gpu", "num_batch", "temperature"],
+        "strata" => &["--spec", "--kv", "--expert-cache", "--temperature", "--expert-cache-per-layer", "--adapt-async", "--mmap-experts", "--peer-device"],
+        _ => &[],
+    };
+    let fast_flags: &[&str] = match engine {
+        "llama.cpp" => &["--cache-type-v", "--ctx-size"],
+        "ollama" => &["num_ctx", "num_gpu"],
+        "strata" => &["--spec", "--kv"],
+        _ => &[],
+    };
+
+    let mut result = HashMap::new();
+    for p in all {
+        match mode {
+            "fast" => {
+                if fast_flags.contains(&p.flag) {
+                    result.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+                }
+            }
+            "standard" => {
+                if quick_flags.contains(&p.flag) {
+                    result.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+                }
+            }
+            "full" | _ => {
+                result.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+            }
+        }
+    }
+    result
 }

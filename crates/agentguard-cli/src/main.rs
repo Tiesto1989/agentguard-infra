@@ -103,12 +103,12 @@ enum Command {
         passes: usize,
         #[arg(long, default_value = "llama")]
         engine: String,
+        #[arg(long, default_value = "standard")]
+        mode: String,
         #[arg(long, default_value = "false")]
         apply: bool,
         #[arg(long, default_value = "false")]
         rollback: bool,
-        #[arg(long, default_value = "false")]
-        full: bool,
     },
     /// Export combined report
     Report {
@@ -210,7 +210,7 @@ async fn main() {
                 Err(e) => eprintln!("baseline failed: {e}"),
             }
         }
-        Command::Tune { model, port, ctx, ngl, prompt_tokens, max_output, gpu, passes, engine, apply, rollback, full } => {
+        Command::Tune { model, port, ctx, ngl, prompt_tokens, max_output, gpu, passes, engine, mode, apply, rollback } => {
             match load_license(None) {
                 Some(l) if agentguard_core::license::feature_allowed(&l, "auto_optimization") => {}
                 _ => { eprintln!("feature 'auto_optimization' requires a Pro license (129 EUR). Run: agentguard license --key <file>"); std::process::exit(1); }
@@ -235,16 +235,7 @@ async fn main() {
                 let info = agentguard_core::tuning::detect_engine();
                 let profile = info.config_path.clone().unwrap_or_default();
                 if profile.is_empty() { eprintln!("no strata profile found"); std::process::exit(1); }
-                // Sweep candidates: full registry with --full, otherwise the
-                // highest-impact knobs for a bounded run.
-                let mut candidates: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-                let all: Vec<agentguard_core::params::Param> = agentguard_core::params::params_for("strata");
-                let quick: &[&str] = &["--spec", "--kv", "--expert-cache", "--temperature", "--expert-cache-per-layer", "--adapt-async", "--mmap-experts", "--peer-device"];
-                for p in all {
-                    if full || quick.contains(&p.flag) {
-                        candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
-                    }
-                }
+                let candidates = agentguard_core::params::candidates_for(&mode, "strata");
                 let res = agentguard_core::tuning::tune_strata(&profile, "127.0.0.1", 8280, &info.model, &candidates, prompt_tokens, max_output, passes, apply);
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
                 return;
@@ -261,14 +252,7 @@ async fn main() {
                 let model = if model.is_empty() { "qwen2.5:3b".to_string() } else { model.clone() };
                 let mut base = std::collections::HashMap::new();
                 base.insert("num_ctx".to_string(), ctx.to_string());
-                let mut candidates = std::collections::HashMap::new();
-                let all_ollama: Vec<agentguard_core::params::Param> = agentguard_core::params::params_for("ollama");
-                let quick_ollama: &[&str] = &["num_ctx", "num_gpu", "num_batch", "temperature"];
-                for p in all_ollama {
-                    if full || quick_ollama.contains(&p.flag) {
-                        candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
-                    }
-                }
+                let candidates = agentguard_core::params::candidates_for(&mode, "ollama");
                 let res = agentguard_core::tuning::tune_ollama(&model, "127.0.0.1", 11434, &base, &candidates, passes);
                 if let Some(svc) = &service {
                     eprintln!("restoring {svc}");
@@ -299,14 +283,7 @@ async fn main() {
                 if k == "-m" || k == "--port" || k == "--host" { continue; }
                 base.insert(k.clone(), v.clone());
             }
-            let mut candidates = std::collections::HashMap::new();
-            let all_llama: Vec<agentguard_core::params::Param> = agentguard_core::params::params_for("llama.cpp");
-            let quick_llama: &[&str] = &["--cache-type-v", "--cache-type-k", "-fa", "--ctx-size", "--n-gpu-layers", "--temperature"];
-            for p in all_llama {
-                if full || quick_llama.contains(&p.flag) {
-                    candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
-                }
-            }
+            let candidates = agentguard_core::params::candidates_for(&mode, "llama.cpp");
             let res = agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, prompt_tokens, max_output, &gpu, passes);
             if let Some(svc) = &service {
                 eprintln!("restoring service {svc}");

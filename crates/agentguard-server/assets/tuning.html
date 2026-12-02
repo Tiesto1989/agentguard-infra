@@ -38,11 +38,31 @@
     <section class="card">
       <h2>2. Tuning-Loop ausführen</h2>
       <form id="tuneform">
+        <label>Engine
+          <select id="engine">
+            <option value="llama">llama.cpp</option>
+            <option value="ollama">Ollama</option>
+            <option value="strata">Strata</option>
+          </select>
+        </label>
         <label>Modell <input id="model" value="/home/fenris/.hermes/cache/scratch/qwen2.5-1.5b-q4k.gguf"></label>
         <label>Port <input id="port" value="8284"></label>
         <label>Context <input id="ctx" value="4096"></label>
         <label>NGL <input id="ngl" value="99"></label>
+        <label>Sweep-Modus
+          <select id="mode">
+            <option value="fast">Fast (2-3 Haupthebel)</option>
+            <option value="standard" selected>Standard (gängigste Hebel)</option>
+            <option value="full">Full (jeder Parameter)</option>
+          </select>
+        </label>
+        <label>Prompt-Token <input id="prompt_tokens" value="600"></label>
+        <label>Max Output <input id="max_output" value="120"></label>
+        <label style="display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="apply"> Verbesserung übernehmen (Apply)
+        </label>
         <button type="submit">Tuning starten</button>
+        <button type="button" id="btnRollback" style="margin-left:8px; background:#c00;">Rollback (Strata-Profil zurücksetzen)</button>
       </form>
       <div id="status"></div>
     </section>
@@ -55,30 +75,53 @@
   <footer>Tuning misst real. Jeder Schritt enthält Decode-Vorher/Nachher + Needle/Logik-Status.</footer>
   <script>
     fetch('/api/engine').then(r => r.json()).then(e => {
-      const params = Object.entries(e.params || {}).map(([k,v]) => `<code>${k}=${v}</code>`).join(' ');
       document.getElementById('engine').innerHTML =
         `<p><strong>Engine:</strong> ${e.engine} | <strong>Service:</strong> ${e.service} | <strong>Modell:</strong> ${e.model} | <strong>Port:</strong> ${e.port}</p>` +
-        `<p><strong>Parameter:</strong> ${params || '—'}</p>`;
+        `<p><strong>Parameter:</strong> ${Object.entries(e.params || {}).map(([k,v]) => `<code>${k}=${v}</code>`).join(' ') || '—'}</p>`;
       if (e.model) document.getElementById('model').value = e.model;
       if (e.port) document.getElementById('port').value = e.port;
+      // Default-Engine im Select anpassen
+      document.getElementById('engine').value = e.engine || 'llama';
+    });
+
+    document.getElementById('btnRollback').addEventListener('click', async () => {
+      if (!confirm('Wirklich das zuletzt getunte Strata-Profil zurücksetzen?')) return;
+      document.getElementById('status').textContent = 'Rollback läuft…';
+      const r = await fetch('/api/tune', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ engine: 'strata', rollback: true })
+      });
+      const d = await r.json();
+      document.getElementById('status').textContent = d.rolled_back ? 'Rollback erfolgreich.' : 'Rollback fehlgeschlagen.';
+      document.getElementById('results').innerHTML = '';
     });
 
     document.getElementById('tuneform').addEventListener('submit', async (ev) => {
       ev.preventDefault();
       document.getElementById('status').textContent = 'Tuning läuft (mehrere Messungen)…';
+      document.getElementById('results').innerHTML = '';
       const body = {
+        engine: document.getElementById('engine').value,
         model: document.getElementById('model').value,
         port: parseInt(document.getElementById('port').value, 10),
         ctx: parseInt(document.getElementById('ctx').value, 10),
         ngl: parseInt(document.getElementById('ngl').value, 10),
-        prompt_tokens: 600,
-        max_output: 120,
+        mode: document.getElementById('mode').value,
+        apply: document.getElementById('apply').checked,
+        rollback: false,
+        prompt_tokens: parseInt(document.getElementById('prompt_tokens').value, 10),
+        max_output: parseInt(document.getElementById('max_output').value, 10),
       };
       const r = await fetch('/api/tune', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
       const d = await r.json();
-      document.getElementById('status').textContent = `Baseline: ${d.baseline_decode.toFixed(1)} tok/s (TTFT ${d.baseline_ttft.toFixed(0)} ms)`;
+      if (d.error) {
+        document.getElementById('status').textContent = 'Fehler: ' + d.error;
+        return;
+      }
+      document.getElementById('status').textContent = `Baseline: ${d.baseline_decode.toFixed(1)} tok/s (TTFT ${d.baseline_ttft.toFixed(0)} ms) | Applied: ${d.applied ? 'JA' : 'NEIN'}`;
       let rows = d.steps.map(s => `<tr><td>${s.param}</td><td>${s.from || '—'} → ${s.to}</td><td>${s.measured_decode.toFixed(1)}</td><td>${s.improved ? '✓ übernommen' : '✗'}</td><td>${s.needle_pass ? '✓' : '✗'}</td></tr>`).join('');
-      const best = Object.entries(d.best_params).map(([k,v]) => `<code>${k}=${v}</code>`).join(' ');
+      const best = Object.entries(d.best_params || {}).map(([k,v]) => `<code>${k}=${v}</code>`).join(' ');
       document.getElementById('results').innerHTML =
         `<table><thead><tr><th>Parameter</th><th>Änderung</th><th>Decode tok/s</th><th>Übernahme</th><th>Needle</th></tr></thead><tbody>${rows}</tbody></table>` +
         `<p><strong>Beste Parameter:</strong> ${best}</p>`;
