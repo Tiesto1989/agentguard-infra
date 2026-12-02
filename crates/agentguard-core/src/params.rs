@@ -22,7 +22,6 @@ pub fn llama_params() -> Vec<Param> {
         Param { flag: "--batch-size", meaning: "Logical batch size for prompt processing (tokens per batch). Larger = faster prefill.", value_type: "int", candidates: vec!["512", "1024", "2048", "4096"] },
         Param { flag: "--ubatch-size", meaning: "Physical batch size (tokens processed per forward pass). Must be <= batch-size.", value_type: "int", candidates: vec!["128", "256", "512"] },
         Param { flag: "--threads", meaning: "CPU threads for inference. More = faster on CPU-bound work.", value_type: "int", candidates: vec!["4", "8", "16"] },
-        Param { flag: "--mmap", meaning: "Memory-map the model file. Faster load, lower RAM if shared; disable if RAM pressure.", value_type: "bool", candidates: vec!["true", "false"] },
         Param { flag: "--temperature", meaning: "Sampling temperature. 0 = greedy/deterministic (best for benchmarking).", value_type: "float", candidates: vec!["0.0", "0.5", "0.8"] },
     ]
 }

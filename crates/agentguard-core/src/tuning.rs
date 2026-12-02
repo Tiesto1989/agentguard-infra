@@ -490,7 +490,7 @@ pub fn tune_llama(
     gpu: &str,
     max_passes: usize,
 ) -> TuneResult {
-    let spawn = |params: &HashMap<String, String>| -> std::process::Child {
+    let spawn = |params: &HashMap<String, String>| -> Option<std::process::Child> {
         let mut cmd = Command::new("llama-server");
         cmd.arg("-m").arg(model);
         cmd.arg("--host").arg("127.0.0.1").arg("--port").arg(port.to_string());
@@ -509,9 +509,9 @@ pub fn tune_llama(
                 cmd.arg(k).arg(v);
             }
         }
-        cmd.spawn().expect("spawn llama-server")
+        cmd.spawn().ok()
     };
-    let wait_ready = || {
+    let wait_ready = || -> bool {
         for _ in 0..120 {
             if let Ok(r) = crate::http::http_get("127.0.0.1", port, "/v1/models", 2000) {
                 if r.status == 200 { return true; }
@@ -521,14 +521,16 @@ pub fn tune_llama(
         false
     };
     let measure = |params: &HashMap<String, String>| -> (f64, f64, bool, bool) {
-        let child = spawn(params);
-        wait_ready();
+        let Some(mut child) = spawn(params) else { return (0.0, 0.0, false, false); };
+        if !wait_ready() {
+            let _ = child.kill(); let _ = child.wait();
+            return (0.0, 0.0, false, false);
+        }
         let target = BenchmarkTarget { provider: "llama".into(), host: "127.0.0.1".into(), port, path: "/v1/chat/completions".into(), model: model.into() };
         let run = run_benchmark(&target, prompt_tokens, max_output, 60_000);
         let needle = needle_test("127.0.0.1", port, model);
         let logic = logic_test("127.0.0.1", port, model);
-        let mut child = child;
-        child.kill(); child.wait();
+        let _ = child.kill(); let _ = child.wait();
         match run {
             Ok(r) => (r.decode_tps.unwrap_or(0.0), r.ttft_ms.unwrap_or(0.0), needle, logic),
             Err(_) => (0.0, 0.0, false, false),
