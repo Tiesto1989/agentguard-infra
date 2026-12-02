@@ -296,7 +296,9 @@ pub fn tune_ollama(
 }
 
 /// Closed-loop tuning for Strata: edit the profile args, restart the service,
-/// measure, keep improvements. Original profile is backed up and restored.
+/// measure, keep improvements. Original profile is backed up to `.agentguard-bak`
+/// for rollback. If `apply` is true and an improvement is found, the best
+/// configuration is written back to the profile permanently.
 pub fn tune_strata(
     profile_path: &str,
     host: &str,
@@ -306,8 +308,13 @@ pub fn tune_strata(
     prompt_tokens: usize,
     max_output: usize,
     max_passes: usize,
+    apply: bool,
 ) -> TuneResult {
     let original = std::fs::read_to_string(profile_path).unwrap_or_default();
+    let bak_path = format!("{}.agentguard-bak", profile_path);
+    // Always back up the original profile so rollback is possible later.
+    std::fs::write(&bak_path, &original).ok();
+
     let parse_args = |json: &str| -> Vec<String> {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
             if let Some(a) = v["args"].as_array() {
@@ -325,13 +332,15 @@ pub fn tune_strata(
             args.push(value.to_string());
         }
     };
-    let apply_and_restart = |args: &Vec<String>| {
-        // Preserve every original profile field; only swap the args array.
+    let write_args = |args: &Vec<String>| {
         let mut root: serde_json::Value = serde_json::from_str(&original).unwrap_or(serde_json::json!({}));
         root["args"] = serde_json::Value::from(args.clone());
         std::fs::write(profile_path, serde_json::to_string(&root).unwrap()).ok();
+    };
+    let restart_service = || {
         let _ = Command::new("sudo").args(["systemctl", "restart", "strata.service"]).output();
-        // wait for readiness
+    };
+    let wait_ready = || -> bool {
         for _ in 0..120 {
             if let Ok(r) = crate::http::http_get(host, port, "/v1/models", 3000) {
                 if r.status == 200 { return true; }
@@ -339,6 +348,11 @@ pub fn tune_strata(
             thread::sleep(Duration::from_millis(1000));
         }
         false
+    };
+    let apply_and_restart = |args: &Vec<String>| {
+        write_args(args);
+        restart_service();
+        wait_ready()
     };
     let measure = |args: &Vec<String>| -> (f64, bool, bool) {
         if !apply_and_restart(args) { return (0.0, false, false); }
@@ -370,18 +384,57 @@ pub fn tune_strata(
         }
         if !improved_this_pass { break; }
     }
-    // restore original profile and restart
+
+    // Apply or rollback
+    if apply && best_decode > base_decode {
+        write_args(&current);
+        restart_service();
+        // Verify the applied config is live
+        thread::sleep(Duration::from_secs(3));
+        let _ = wait_ready();
+        let mut bp = HashMap::new();
+        let mut i = 0;
+        while i < current.len() {
+            if current[i].starts_with('-') {
+                bp.insert(current[i].clone(), current.get(i + 1).cloned().unwrap_or_else(|| "true".to_string()));
+                i += 2;
+            } else { i += 1; }
+        }
+        TuneResult { engine: "strata".into(), baseline_decode: base_decode, baseline_ttft: 0.0, steps, best_params: bp, applied: true }
+    } else {
+        // Restore original profile and restart
+        std::fs::write(profile_path, &original).ok();
+        restart_service();
+        let _ = wait_ready();
+        let mut bp = HashMap::new();
+        let mut i = 0;
+        while i < current.len() {
+            if current[i].starts_with('-') {
+                bp.insert(current[i].clone(), current.get(i + 1).cloned().unwrap_or_else(|| "true".to_string()));
+                i += 2;
+            } else { i += 1; }
+        }
+        TuneResult { engine: "strata".into(), baseline_decode: base_decode, baseline_ttft: 0.0, steps, best_params: bp, applied: false }
+    }
+}
+
+/// Roll back a previously applied Strata tune: restore the `.agentguard-bak`
+/// profile and restart the service.
+pub fn rollback_strata(profile_path: &str, host: &str, port: u16) -> bool {
+    let bak_path = format!("{}.agentguard-bak", profile_path);
+    let original = match std::fs::read_to_string(&bak_path) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
     std::fs::write(profile_path, &original).ok();
     let _ = Command::new("sudo").args(["systemctl", "restart", "strata.service"]).output();
-    let mut bp = HashMap::new();
-    let mut i = 0;
-    while i < current.len() {
-        if current[i].starts_with('-') {
-            bp.insert(current[i].clone(), current.get(i + 1).cloned().unwrap_or_else(|| "true".to_string()));
-            i += 2;
-        } else { i += 1; }
+    for _ in 0..120 {
+        if let Ok(r) = crate::http::http_get(host, port, "/v1/models", 3000) {
+            if r.status == 200 { return true; }
+        }
+        thread::sleep(Duration::from_millis(1000));
     }
-    TuneResult { engine: "strata".into(), baseline_decode: base_decode, baseline_ttft: 0.0, steps, best_params: bp, applied: false }
+    false
 }
 
 /// Needle-in-a-Haystack correctness test against the endpoint.

@@ -45,6 +45,17 @@ pub fn strata_params() -> Vec<Param> {
         Param { flag: "--batch", meaning: "Decode up to N requests together in batch slots (2..8), each with its own session. Needs VRAM per slot.", value_type: "int", candidates: vec!["0", "2", "4"] },
         Param { flag: "--pool-workers", meaning: "CPU expert pool worker count. Default 0 = every physical core except the host loop.", value_type: "int", candidates: vec!["0", "4", "8"] },
         Param { flag: "--ram-keep-gib", meaning: "RAM to leave free for your own work (GiB). Expert arena used only if this much stays available.", value_type: "int", candidates: vec!["0", "4", "8"] },
+        Param { flag: "--expert-cache-device1", meaning: "Fill CUDA1 with N experts or as many fit — peer GPU as adaptive expert-cache tier.", value_type: "enum", candidates: vec!["0", "auto"] },
+        Param { flag: "--expert-cache-device2", meaning: "Fill CUDA2 with more experts — third GPU as expert-cache tier.", value_type: "enum", candidates: vec!["0", "auto"] },
+        Param { flag: "--peer-device", meaning: "Second GPU as adaptive expert-cache tier (rows over P2P; also computes its experts' prompt rows).", value_type: "enum", candidates: vec!["0", "1", "2", "3"] },
+        Param { flag: "--peer-reserve-mib", meaning: "VRAM the peer tier leaves free on its card (MiB).", value_type: "int", candidates: vec!["600", "1024", "2048"] },
+        Param { flag: "--mmap-experts", meaning: "Opt OUT of the resident expert arena, back to MapViewOfFile. Depends on OS page cache.", value_type: "bool", candidates: vec!["true", "false"] },
+        Param { flag: "--shared-expert-arena", meaning: "Linux: back the resident arena with one MAP_SHARED file (put on /dev/shm).", value_type: "bool", candidates: vec!["true", "false"] },
+        Param { flag: "--resident-cpu-experts", meaning: "With mmap and static profile: keep experts the GPU cache doesn't hold resident in RAM.", value_type: "bool", candidates: vec!["true", "false"] },
+        Param { flag: "--no-ple", meaning: "Explicit diagnostic ablation of the PLE layer (layer 1's PLE silently skipped without --ple-gguf).", value_type: "bool", candidates: vec!["true", "false"] },
+        Param { flag: "--short-read", meaning: "Read at most N fresh text tokens through decode windows instead of batched prompt path (0 = off).", value_type: "int", candidates: vec!["0", "64", "128"] },
+        Param { flag: "--prompt-cache-every", meaning: "Also checkpoint every N fresh prompt tokens (0 = off).", value_type: "int", candidates: vec!["0", "8192", "16384"] },
+        Param { flag: "--temperature", meaning: "Sampling temperature. 0 = greedy/deterministic (best for benchmarking).", value_type: "float", candidates: vec!["0.0", "0.55", "0.8"] },
     ]
 }
 
