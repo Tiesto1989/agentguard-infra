@@ -83,6 +83,21 @@ enum Command {
         #[arg(long, default_value = "agentguard.db")]
         db: String,
     },
+    /// Closed-loop tuning: fixed basis, stepwise param changes, measure, keep improvements
+    Tune {
+        #[arg(long, default_value = "/home/fenris/.hermes/cache/scratch/qwen2.5-1.5b-q4k.gguf")]
+        model: String,
+        #[arg(long, default_value = "8284")]
+        port: u16,
+        #[arg(long, default_value = "4096")]
+        ctx: usize,
+        #[arg(long, default_value = "99")]
+        ngl: u32,
+        #[arg(long, default_value = "1000")]
+        prompt_tokens: usize,
+        #[arg(long, default_value = "200")]
+        max_output: usize,
+    },
     /// Export combined report
     Report {
         #[arg(long, default_value = "json")]
@@ -182,6 +197,27 @@ async fn main() {
                 }
                 Err(e) => eprintln!("baseline failed: {e}"),
             }
+        }
+        Command::Tune { model, port, ctx, ngl, prompt_tokens, max_output } => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "auto_optimization") => {}
+                _ => { eprintln!("feature 'auto_optimization' requires a Pro license (129 EUR). Run: agentguard license --key <file>"); std::process::exit(1); }
+            }
+            let mut base = std::collections::HashMap::new();
+            base.insert("-m".to_string(), model.clone());
+            base.insert("--ctx-size".to_string(), ctx.to_string());
+            base.insert("-ngl".to_string(), ngl.to_string());
+            let mut candidates = std::collections::HashMap::new();
+            for p in agentguard_core::params::params_for("llama.cpp") {
+                candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+            }
+            // Bound the sweep: keep the highest-impact params for a quick run.
+            let keep: std::collections::HashMap<String, Vec<String>> = candidates
+                .into_iter()
+                .filter(|(k, _)| k == "--cache-type-v" || k == "--cache-type-k" || k == "--flash-attn" || k == "--ctx-size")
+                .collect();
+            let res = agentguard_core::tuning::tune_llama(&model, port, &base, &keep, prompt_tokens, max_output);
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
         }
         Command::LicenseIssue { tier, device, key_file, days } => {
             if !agentguard_core::license::features_for(&tier).iter().any(|f| f == "cli") {
