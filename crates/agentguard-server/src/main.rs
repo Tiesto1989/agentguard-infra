@@ -340,19 +340,21 @@ async fn api_tune(Json(req): Json<TuneReq>) -> Response {
     let pt = req.prompt_tokens;
     let mo = req.max_output;
     let handle = tokio::task::spawn_blocking(move || {
+        let engine = agentguard_core::tuning::detect_llama();
+        let model = if model.is_empty() { engine.model.clone() } else { model.clone() };
         let mut base = std::collections::HashMap::new();
         base.insert("-m".to_string(), model.clone());
         base.insert("--ctx-size".to_string(), ctx.to_string());
         base.insert("-ngl".to_string(), ngl.to_string());
+        for (k, v) in &engine.params {
+            if k == "-m" || k == "--port" || k == "--host" { continue; }
+            base.insert(k.clone(), v.clone());
+        }
         let mut candidates = std::collections::HashMap::new();
         for p in agentguard_core::params::params_for("llama.cpp") {
             candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
         }
-        let keep: std::collections::HashMap<String, Vec<String>> = candidates
-            .into_iter()
-            .filter(|(k, _)| k == "--cache-type-v" || k == "--cache-type-k" || k == "-fa" || k == "--ctx-size")
-            .collect();
-        agentguard_core::tuning::tune_llama(&model, port, &base, &keep, pt, mo, "1")
+        agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, pt, mo, "1", 2)
     }).await;
     match handle {
         Ok(res) => Json(serde_json::to_value(res).unwrap()).into_response(),

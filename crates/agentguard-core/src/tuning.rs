@@ -141,6 +141,32 @@ pub fn detect_engine() -> EngineInfo {
     }
 }
 
+/// Detect the llama.cpp instance that is actually running (ignores Strata).
+/// Returns the model path and the real flags of the live llama-server process.
+pub fn detect_llama() -> EngineInfo {
+    let out = Command::new("ps").args(["-eo", "pid,comm,cmd"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("llama-server") {
+            let pid: u32 = line.trim().split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+            let cmdline = std::fs::read_to_string(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
+            let params = parse_cmdline(&cmdline);
+            let port = params.get("--port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(8080);
+            let model = params.get("-m").cloned().unwrap_or_default();
+            return EngineInfo {
+                engine: "llama".into(),
+                service: "llama-server".into(),
+                model,
+                host: "127.0.0.1".into(),
+                port,
+                params,
+                config_path: None,
+            };
+        }
+    }
+    EngineInfo { engine: "none".into(), service: "".into(), model: "".into(), host: "127.0.0.1".into(), port: 0, params: HashMap::new(), config_path: None }
+}
+
 /// Needle-in-a-Haystack correctness test against the endpoint.
 pub fn needle_test(host: &str, port: u16, model: &str) -> bool {
     let secret = "ZEBRA";
@@ -192,6 +218,7 @@ pub fn tune_llama(
     prompt_tokens: usize,
     max_output: usize,
     gpu: &str,
+    max_passes: usize,
 ) -> TuneResult {
     let spawn = |params: &HashMap<String, String>| -> std::process::Child {
         let mut cmd = Command::new("llama-server");
@@ -235,34 +262,42 @@ pub fn tune_llama(
 
     let (base_decode, base_ttft, _, _) = measure(base_params);
     let mut current = base_params.clone();
+    let mut best_decode = base_decode;
     let mut steps = Vec::new();
 
-    for (param, values) in candidates {
-        let mut best_val = current.get(param).cloned();
-        let mut best_score = base_decode;
-        for v in values {
-            if best_val.as_ref() == Some(&v) { continue; }
-            let mut trial = current.clone();
-            trial.insert(param.clone(), v.clone());
-            let (d, _, needle, logic) = measure(&trial);
-            let improved = needle && logic && d > best_score;
-            steps.push(TuneStep {
-                param: param.clone(),
-                from: best_val.clone().unwrap_or_default(),
-                to: v.clone(),
-                baseline_decode: best_score,
-                measured_decode: d,
-                improved,
-                needle_pass: needle,
-            });
-            if improved {
-                best_score = d;
-                best_val = Some(v.clone());
+    // Multi-pass hill climbing: keep searching across passes until no further
+    // improvement is found. Does NOT stop at the first improvement.
+    for pass in 0..max_passes {
+        let mut improved_this_pass = false;
+        for (param, values) in candidates {
+            for v in values {
+                if current.get(param).map(|c| c == v).unwrap_or(false) {
+                    continue; // already the current value
+                }
+                let mut trial = current.clone();
+                trial.insert(param.clone(), v.clone());
+                let (d, _, needle, logic) = measure(&trial);
+                let improved = needle && logic && d > best_decode;
+                steps.push(TuneStep {
+                    param: param.clone(),
+                    from: current.get(param).cloned().unwrap_or_default(),
+                    to: v.clone(),
+                    baseline_decode: best_decode,
+                    measured_decode: d,
+                    improved,
+                    needle_pass: needle,
+                });
+                if improved {
+                    best_decode = d;
+                    current = trial;
+                    improved_this_pass = true;
+                }
             }
         }
-        if let Some(bv) = best_val {
-            current.insert(param.clone(), bv);
+        if !improved_this_pass {
+            break; // no gain in a full pass -> converged
         }
+        let _ = pass;
     }
 
     TuneResult {

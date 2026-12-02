@@ -85,7 +85,7 @@ enum Command {
     },
     /// Closed-loop tuning: fixed basis, stepwise param changes, measure, keep improvements
     Tune {
-        #[arg(long, default_value = "/home/fenris/models/vision/Qwen3-VL-4B-Instruct-Q6_K.gguf")]
+        #[arg(long, default_value = "")]
         model: String,
         #[arg(long, default_value = "8284")]
         port: u16,
@@ -99,6 +99,8 @@ enum Command {
         max_output: usize,
         #[arg(long, default_value = "1")]
         gpu: String,
+        #[arg(long, default_value = "2")]
+        passes: usize,
     },
     /// Export combined report
     Report {
@@ -200,31 +202,39 @@ async fn main() {
                 Err(e) => eprintln!("baseline failed: {e}"),
             }
         }
-        Command::Tune { model, port, ctx, ngl, prompt_tokens, max_output, gpu } => {
+        Command::Tune { model, port, ctx, ngl, prompt_tokens, max_output, gpu, passes } => {
             match load_license(None) {
                 Some(l) if agentguard_core::license::feature_allowed(&l, "auto_optimization") => {}
                 _ => { eprintln!("feature 'auto_optimization' requires a Pro license (129 EUR). Run: agentguard license --key <file>"); std::process::exit(1); }
             }
-            let mut base = std::collections::HashMap::new();
-            base.insert("-m".to_string(), model.clone());
-            base.insert("--ctx-size".to_string(), ctx.to_string());
-            base.insert("-ngl".to_string(), ngl.to_string());
-            let mut candidates = std::collections::HashMap::new();
-            for p in agentguard_core::params::params_for("llama.cpp") {
-                candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
-            }
-            // Bound the sweep: keep the highest-impact params for a quick run.
-            let keep: std::collections::HashMap<String, Vec<String>> = candidates
-                .into_iter()
-                .filter(|(k, _)| k == "--cache-type-v" || k == "--cache-type-k" || k == "-fa" || k == "--ctx-size")
-                .collect();
             // Condition: the reference sweep must stay pinned to GPU 1 (the 2060),
             // never drift onto GPU 0 where Strata runs.
             if gpu != "1" {
                 eprintln!("tune reference must run on GPU 1 (got --gpu {gpu}). Refusing to drift off GPU 1.");
                 std::process::exit(1);
             }
-            let res = agentguard_core::tuning::tune_llama(&model, port, &base, &keep, prompt_tokens, max_output, &gpu);
+            // Use the model + params of the instance that is actually running,
+            // unless the caller explicitly passed a model.
+            let engine = agentguard_core::tuning::detect_llama();
+            let model = if model.is_empty() { engine.model.clone() } else { model.clone() };
+            if model.is_empty() {
+                eprintln!("no running llama instance found and no --model given. Start one or pass --model.");
+                std::process::exit(1);
+            }
+            let mut base = std::collections::HashMap::new();
+            base.insert("-m".to_string(), model.clone());
+            base.insert("--ctx-size".to_string(), ctx.to_string());
+            base.insert("-ngl".to_string(), ngl.to_string());
+            // Seed the basis from the running instance's real flags where known.
+            for (k, v) in &engine.params {
+                if k == "-m" || k == "--port" || k == "--host" { continue; }
+                base.insert(k.clone(), v.clone());
+            }
+            let mut candidates = std::collections::HashMap::new();
+            for p in agentguard_core::params::params_for("llama.cpp") {
+                candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
+            }
+            let res = agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, prompt_tokens, max_output, &gpu, passes);
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
         }
         Command::LicenseIssue { tier, device, key_file, days } => {
