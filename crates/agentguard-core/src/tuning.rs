@@ -326,10 +326,10 @@ pub fn tune_strata(
         }
     };
     let apply_and_restart = |args: &Vec<String>| {
-        let mut obj: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-        obj.insert("exe".to_string(), serde_json::Value::from("component:strata-engine"));
-        obj.insert("args".to_string(), serde_json::Value::from(args.clone()));
-        std::fs::write(profile_path, serde_json::to_string(&obj).unwrap()).ok();
+        // Preserve every original profile field; only swap the args array.
+        let mut root: serde_json::Value = serde_json::from_str(&original).unwrap_or(serde_json::json!({}));
+        root["args"] = serde_json::Value::from(args.clone());
+        std::fs::write(profile_path, serde_json::to_string(&root).unwrap()).ok();
         let _ = Command::new("sudo").args(["systemctl", "restart", "strata.service"]).output();
         // wait for readiness
         for _ in 0..120 {

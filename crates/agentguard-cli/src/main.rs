@@ -217,10 +217,9 @@ async fn main() {
                 let info = agentguard_core::tuning::detect_engine();
                 let profile = info.config_path.clone().unwrap_or_default();
                 if profile.is_empty() { eprintln!("no strata profile found"); std::process::exit(1); }
+                // Only the single highest-impact Strata knob for a fast test.
                 let mut candidates = std::collections::HashMap::new();
-                for p in agentguard_core::params::params_for("strata") {
-                    candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
-                }
+                candidates.insert("--spec".to_string(), vec!["4".to_string(), "6".to_string(), "8".to_string()]);
                 let res = agentguard_core::tuning::tune_strata(&profile, "127.0.0.1", 8280, &info.model, &candidates, prompt_tokens, max_output, passes);
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
                 return;
