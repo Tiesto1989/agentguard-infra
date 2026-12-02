@@ -167,6 +167,37 @@ pub fn detect_llama() -> EngineInfo {
     EngineInfo { engine: "none".into(), service: "".into(), model: "".into(), host: "127.0.0.1".into(), port: 0, params: HashMap::new(), config_path: None }
 }
 
+/// PID of the running llama-server process (0 if none).
+pub fn running_llama_pid() -> u32 {
+    let out = Command::new("ps").args(["-eo", "pid,comm,cmd"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("llama-server") {
+            let pid: u32 = line.trim().split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+            if pid != 0 { return pid; }
+        }
+    }
+    0
+}
+
+/// Find the systemd service whose MainPID is the given process, so the sweep
+/// can stop the exact instance it is measuring and restore it afterwards.
+pub fn service_for_pid(pid: u32) -> Option<String> {
+    if pid == 0 { return None; }
+    let units = Command::new("systemctl").args(["list-units", "--type=service", "--plain", "--no-pager"]).output().ok()?;
+    let text = String::from_utf8_lossy(&units.stdout);
+    for line in text.lines() {
+        let unit = line.split_whitespace().next()?;
+        if !unit.ends_with(".service") { continue; }
+        let show = Command::new("systemctl").args(["show", unit, "--property", "MainPID", "--no-pager"]).output().ok()?;
+        let s = String::from_utf8_lossy(&show.stdout);
+        if s.contains(&format!("MainPID={}", pid)) {
+            return Some(unit.to_string());
+        }
+    }
+    None
+}
+
 /// Needle-in-a-Haystack correctness test against the endpoint.
 pub fn needle_test(host: &str, port: u16, model: &str) -> bool {
     let secret = "ZEBRA";

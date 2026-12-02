@@ -221,11 +221,19 @@ async fn main() {
                 eprintln!("no running llama instance found and no --model given. Start one or pass --model.");
                 std::process::exit(1);
             }
+            // Auto-stop the running instance's service so the sweep measures
+            // without contention, then restore it.
+            let pid = agentguard_core::tuning::running_llama_pid();
+            let service = agentguard_core::tuning::service_for_pid(pid);
+            if let Some(svc) = &service {
+                eprintln!("stopping detected service {svc} (pid {pid}) for a clean sweep");
+                let _ = std::process::Command::new("sudo").args(["systemctl", "stop", svc]).output();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
             let mut base = std::collections::HashMap::new();
             base.insert("-m".to_string(), model.clone());
             base.insert("--ctx-size".to_string(), ctx.to_string());
             base.insert("-ngl".to_string(), ngl.to_string());
-            // Seed the basis from the running instance's real flags where known.
             for (k, v) in &engine.params {
                 if k == "-m" || k == "--port" || k == "--host" { continue; }
                 base.insert(k.clone(), v.clone());
@@ -235,6 +243,10 @@ async fn main() {
                 candidates.insert(p.flag.to_string(), p.candidates.iter().map(|s| s.to_string()).collect());
             }
             let res = agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, prompt_tokens, max_output, &gpu, passes);
+            if let Some(svc) = &service {
+                eprintln!("restoring service {svc}");
+                let _ = std::process::Command::new("sudo").args(["systemctl", "start", svc]).output();
+            }
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
         }
         Command::LicenseIssue { tier, device, key_file, days } => {
