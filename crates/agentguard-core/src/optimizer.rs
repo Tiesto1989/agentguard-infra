@@ -19,6 +19,9 @@ pub struct Recommendation {
     pub rollback: String,
     pub basis: String, // "measured" | "theoretical"
     pub status: String, // proposed | approved | applied | rolled_back
+    /// Beweise: konkrete Messwerte/Scan-Fakten, die diese Empfehlung tragen.
+    #[serde(default)]
+    pub evidence: Vec<String>,
 }
 
 /// Regelbasierte Analyse der Hardware + optional letzter Benchmark-Werte.
@@ -40,6 +43,10 @@ pub fn analyze(hw: &HardwareInventory, last_decode_tps: Option<f64>) -> Vec<Reco
             rollback: "FP16-Config aus Snapshot wiederherstellen".into(),
             basis: "theoretical".into(),
             status: "proposed".into(),
+            evidence: vec![
+                format!("Hardware-Scan: {} GPUs, Gesamt-VRAM {} MB (Schwelle 20000 MB)", hw.gpus.len(), total_vram),
+                format!("RAM verfügbar: {} MB", hw.ram.available_mb),
+            ],
         });
     }
 
@@ -57,6 +64,10 @@ pub fn analyze(hw: &HardwareInventory, last_decode_tps: Option<f64>) -> Vec<Reco
             rollback: "Snapshot der Config wiederherstellen".into(),
             basis: "measured".into(),
             status: "proposed".into(),
+            evidence: vec![
+                format!("Hardware-Scan: RAM verfügbar {} MB (Schwelle 2000 MB)", hw.ram.available_mb),
+                format!("RAM gesamt: {} MB", hw.ram.total_mb),
+            ],
         });
     }
 
@@ -75,6 +86,7 @@ pub fn analyze(hw: &HardwareInventory, last_decode_tps: Option<f64>) -> Vec<Reco
                 rollback: "Vorherige Modell-Config aus Snapshot".into(),
                 basis: "measured".into(),
                 status: "proposed".into(),
+            evidence: vec![format!("Benchmark-Historie: gemessene Decode-Rate {:.1} tok/s (Schwelle 10 tok/s)", tps)],
             });
         }
     }
@@ -94,6 +106,7 @@ pub fn analyze(hw: &HardwareInventory, last_decode_tps: Option<f64>) -> Vec<Reco
                 rollback: "nicht nötig".into(),
                 basis: "measured".into(),
                 status: "proposed".into(),
+            evidence: vec![format!("Hardware-Scan: GPU '{}' lieferte kein VRAM (Quelle: {})", g.name, g.source)],
             });
         }
     }
@@ -142,6 +155,17 @@ mod tests {
     fn every_recommendation_has_full_fields() {
         for r in analyze(&hw(1000, Some(6000)), Some(3.0)) {
             assert!(!r.current_state.is_empty() && !r.bottleneck.is_empty() && !r.action.is_empty() && !r.expected_effect.is_empty() && !r.risk.is_empty() && !r.measurement.is_empty() && !r.rollback.is_empty());
+        }
+    }
+
+    #[test]
+    fn every_recommendation_carries_evidence() {
+        // Wunschliste #1: Beweise statt Behauptungen — jede Empfehlung nennt Messwerte/Scan-Fakten
+        let recs = analyze(&hw(1000, Some(6000)), Some(3.0));
+        assert!(!recs.is_empty());
+        for r in &recs {
+            assert!(!r.evidence.is_empty(), "{} ohne evidence", r.id);
+            assert!(r.evidence.iter().any(|e| !e.is_empty()));
         }
     }
 }

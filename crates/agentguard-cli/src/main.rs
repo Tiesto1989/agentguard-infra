@@ -153,6 +153,56 @@ enum Command {
         #[arg(long)]
         rollback: bool,
     },
+    /// Wizard (S1): "Ich habe einen PC — was passt?" Hardware -> passende Modelle + Engine
+    Wizard {
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        quality: Option<String>,
+        #[arg(long, default_value = "8192")]
+        ctx: usize,
+        #[arg(long, default_value = "5")]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare (S2): Aktueller Stand vs. Katalog-Alternativen
+    Compare {
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value = "8192")]
+        ctx: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Kostenmodell: lokale Inferenz vs. Cloud-API (€)
+    Cost {
+        #[arg(long)]
+        kwh: Option<f64>,
+        #[arg(long)]
+        watts: Option<f64>,
+        #[arg(long)]
+        hours: Option<f64>,
+        #[arg(long)]
+        price: Option<f64>,
+        #[arg(long)]
+        months: Option<f64>,
+        #[arg(long)]
+        tps: Option<f64>,
+        #[arg(long)]
+        cloud_price: Option<f64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Doctor: Drift-Analyse + Regel-Checks aus der Benchmark-Historie
+    Doctor {
+        #[arg(long, default_value = "agentguard.db")]
+        db: String,
+        #[arg(long, default_value = "15.0")]
+        threshold: f64,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -325,7 +375,7 @@ async fn main() {
             let lic = agentguard_core::license::License { product: "AgentGuard".into(), tier, device_id: device, issued_at_epoch: now, expires_at_epoch: now + days * 86400 };
             let signed = agentguard_core::license::issue_license(&lic, &signer);
             println!("{}", serde_json::to_string_pretty(&signed).unwrap());
-            println!("public key for verification: {}", signer.verifying_key().to_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
+            eprintln!("public key for verification: {}", signer.verifying_key().to_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
         }
         Command::License { key } => {
             match key {
@@ -484,6 +534,186 @@ async fn main() {
                 "html" => println!("{}", report::report_html(&hw, &providers, &benches)),
                 _ => println!("{}", report::report_markdown(&hw, &providers, &benches)),
             }
+        }
+        Command::Wizard { task, quality, ctx, limit, json } => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "model_calculator") => {}
+                _ => { eprintln!("feature 'model_calculator' erfordert eine Basic-Lizenz (39 EUR). Aufruf: agentguard license-import --key <datei>"); std::process::exit(1); }
+            }
+            let task = match task {
+                Some(t) => Some(t),
+                None => {
+                    eprint!("Wofür möchtest du KI nutzen? (chat/coding/reasoning/documents/vision/translation/agent, Enter = allgemein): ");
+                    let mut s = String::new();
+                    let _ = std::io::stdin().read_line(&mut s);
+                    let t = s.trim().to_string();
+                    if t.is_empty() { None } else { Some(t) }
+                }
+            };
+            let quality = match quality {
+                Some(q) => q,
+                None => {
+                    eprint!("Qualitäts-Priorität? (high/balanced/speed, Enter = balanced): ");
+                    let mut s = String::new();
+                    let _ = std::io::stdin().read_line(&mut s);
+                    let q = s.trim().to_string();
+                    if q.is_empty() { "balanced".to_string() } else { q }
+                }
+            };
+            let hw = hardware::scan();
+            let fits = agentguard_core::catalog::rank_models(&hw, task.as_deref(), ctx, &quality, limit);
+            let (engine, alternatives, reasons) = agentguard_core::catalog::recommend_engine(&hw, task.as_deref(), false);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                    "hardware": hw,
+                    "task": task,
+                    "quality": quality,
+                    "ctx": ctx,
+                    "fits": fits,
+                    "engine": {"primary": engine, "alternatives": alternatives, "reasons": reasons},
+                    "basis": agentguard_core::catalog::THEORETICAL,
+                })).unwrap());
+                return;
+            }
+            println!("=== AgentGuard-Wizard: Was passt auf deinen PC? ===");
+            let gpus: Vec<String> = hw.gpus.iter().map(|g| format!("{} ({} MB VRAM)", g.name, g.vram_mb.map(|v| v.to_string()).unwrap_or_else(|| "?".into()))).collect();
+            println!("GPU: {} | RAM: {} MB gesamt, {} MB verfügbar", gpus.join(", "), hw.ram.total_mb, hw.ram.available_mb);
+            if fits.is_empty() {
+                println!("Kein Modell passt auf diese Hardware. Tipps: --ctx 4096 (kleinerer Kontext) oder CPU-Offload über llama.cpp (langsamer).");
+            } else {
+                println!("\nTop-{0}-Empfehlungen (Score 0-100; Basis: {1}):", fits.len(), agentguard_core::catalog::THEORETICAL);
+                for (i, f) in fits.iter().enumerate() {
+                    println!("{}. {} [{}] — {:.1} GB Gewichte + {:.1} GB KV = {:.1} GB (Budget {:.1} GB), Score {:.0}", i + 1, f.model, f.quant, f.weight_gb, f.kv_gb, f.total_gb, f.budget_gb, f.score);
+                    if f.fits_offload && !f.fits_gpu { println!("   Hinweis: benötigt CPU-Offload (langsamer)"); }
+                    if !f.task_match && task.is_some() { println!("   Hinweis: keine Task-Treffer für '{}'", task.clone().unwrap_or_default()); }
+                }
+            }
+            println!("\nEmpfohlene Engine: {engine}");
+            for reason in &reasons { println!("  - {reason}"); }
+            if !alternatives.is_empty() { println!("Alternativen: {}", alternatives.join(", ")); }
+            println!("\nNächste Schritte: agentguard compare (Alternativen), agentguard cost --tps <gemessen>, agentguard tune (Runtime-Optimierung).");
+        }
+        Command::Compare { task, ctx, json } => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "recommendations") => {}
+                _ => { eprintln!("feature 'recommendations' erfordert eine Basic-Lizenz (39 EUR). Aufruf: agentguard license-import --key <datei>"); std::process::exit(1); }
+            }
+            let info = agentguard_core::tuning::detect_engine();
+            let hw = hardware::scan();
+            let fits = agentguard_core::catalog::rank_models(&hw, task.as_deref(), ctx, "balanced", 10);
+            let current_entry = if info.model.is_empty() { None } else { agentguard_core::catalog::search(&info.model).first().cloned() };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                    "current": {"engine": info.engine, "model": info.model, "config_path": info.config_path},
+                    "current_catalog_entry": current_entry,
+                    "alternatives": fits,
+                    "basis": agentguard_core::catalog::THEORETICAL,
+                })).unwrap());
+                return;
+            }
+            println!("=== Vergleich: aktueller Stand vs. Katalog ===");
+            if info.engine.is_empty() {
+                println!("Keine lokale Engine erkannt (strata/llama.cpp/ollama). Starte eine oder nutze 'agentguard wizard'.");
+            } else {
+                println!("Läuft: engine={} model='{}' config={}", info.engine, info.model, info.config_path.unwrap_or_else(|| "-".into()));
+                match &current_entry {
+                    Some(e) => println!("Katalog-Eintrag: {} ({}B Parameter, Tasks: {})", e.name, e.params_b, e.tasks.join("/")),
+                    None => println!("Katalog-Eintrag: nicht gefunden — Modell '{}' steht nicht im Katalog; verlasse dich auf eigene Messwerte ('agentguard bench').", info.model),
+                }
+            }
+            println!("\nTop-Alternativen für deine Hardware (Basis: {}):", agentguard_core::catalog::THEORETICAL);
+            if fits.is_empty() { println!("Keine Alternative passt."); }
+            for (i, f) in fits.iter().enumerate().take(5) {
+                println!("{}. {} [{}] {:.1} GB gesamt, Score {:.0}{}", i + 1, f.model, f.quant, f.total_gb, f.score, if f.fits_offload && !f.fits_gpu { " (Offload)" } else { "" });
+            }
+            println!("\nHinweis: Katalogwerte sind theoretisch — für verifizierte Vergleiche: agentguard bench.");
+        }
+        Command::Cost { kwh, watts, hours, price, months, tps, cloud_price, json } => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "cost_analysis") => {}
+                _ => { eprintln!("feature 'cost_analysis' erfordert eine Advanced-Lizenz (79 EUR). Aufruf: agentguard license-import --key <datei>"); std::process::exit(1); }
+            }
+            let mut profile = agentguard_core::cost::CostProfile::default();
+            if let Some(v) = kwh { profile.eur_per_kwh = v; }
+            if let Some(v) = watts { profile.watts_under_load = v; }
+            if let Some(v) = hours { profile.hours_per_day = v; }
+            if let Some(v) = price { profile.hardware_price_eur = v; }
+            if let Some(v) = months { profile.amortization_months = v; }
+            let tps = match tps {
+                Some(t) => Some(t),
+                None => match history::init_history("agentguard.db").await {
+                    Ok(pool) => history::latest_decode_tps(&pool).await.ok().flatten(),
+                    Err(_) => None,
+                },
+            };
+            if json {
+                let mut out = serde_json::json!({
+                    "profile": profile,
+                    "monthly_electricity_eur": agentguard_core::cost::monthly_electricity(&profile),
+                    "monthly_amortization_eur": agentguard_core::cost::monthly_amortization(&profile),
+                    "monthly_total_eur": agentguard_core::cost::monthly_total(&profile),
+                    "decode_tps": tps,
+                    "basis": profile.basis,
+                });
+                if let Some(t) = tps {
+                    out["cost_per_million_tokens_eur"] = serde_json::json!(agentguard_core::cost::cost_per_million_tokens(&profile, t));
+                    if let Some(cp) = cloud_price {
+                        out["cloud_verdict"] = serde_json::to_value(agentguard_core::cost::compare_with_cloud(&profile, t, cp)).unwrap_or_default();
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                return;
+            }
+            println!("=== Kostenmodell: lokal vs. Cloud (Basis: {}) ===", profile.basis);
+            println!("Annahmen: {:.2} EUR/kWh, {:.0} W unter Last, {:.1} h/Tag, Hardware {:.0} EUR / {:.0} Monate", profile.eur_per_kwh, profile.watts_under_load, profile.hours_per_day, profile.hardware_price_eur, profile.amortization_months);
+            println!("Strom/Monat: {:.2} EUR | Abschreibung/Monat: {:.2} EUR | Gesamt/Monat: {:.2} EUR", agentguard_core::cost::monthly_electricity(&profile), agentguard_core::cost::monthly_amortization(&profile), agentguard_core::cost::monthly_total(&profile));
+            match tps {
+                Some(t) => {
+                    println!("Kosten pro 1 Mio Tokens @ {:.1} tok/s: {:.3} EUR", t, agentguard_core::cost::cost_per_million_tokens(&profile, t));
+                    if let Some(cp) = cloud_price {
+                        let v = agentguard_core::cost::compare_with_cloud(&profile, t, cp);
+                        println!("Cloud-Vergleich @ {:.2} EUR/Mio: lokal spart {:.3} EUR/Mio; Break-Even bei {:.0} Mio Tokens/Monat", cp, v.savings_per_mio, v.breakeven_mio_tokens_month);
+                    } else {
+                        println!("Tipp: --cloud-price <EUR/Mio-Tokens> für den Vergleich mit einem konkreten Cloud-Angebot.");
+                    }
+                }
+                None => println!("Keine gemessene Decode-Rate (--tps <tok/s> oder zuerst 'agentguard bench' ausführen)."),
+            }
+            println!("Hinweis: Strom wird als Leistung×Zeit modelliert; echte Messung via 'agentguard bench' + Steckdosenzähler.");
+        }
+        Command::Doctor { db, threshold, json } => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "continuous_monitoring") => {}
+                _ => { eprintln!("feature 'continuous_monitoring' erfordert eine Pro-Lizenz (129 EUR). Aufruf: agentguard license-import --key <datei>"); std::process::exit(1); }
+            }
+            let hw = hardware::scan();
+            let mut alerts = agentguard_core::rules::check_memory(&hw);
+            alerts.extend(agentguard_core::rules::check_temperature());
+            let mut run_count = 0usize;
+            let mut samples: Vec<(String, i64, f64)> = Vec::new();
+            match history::init_history(&db).await {
+                Ok(pool) => {
+                    let runs = history::fetch(&pool, 500).await.unwrap_or_default();
+                    run_count = runs.len();
+                    for r in &runs {
+                        let key_model = r["model"].as_str().unwrap_or("unknown");
+                        let key_prov = r["provider"].as_str().unwrap_or("local");
+                        let ts = r["measured_at"].as_i64().unwrap_or(0);
+                        if let Some(v) = r["decode_tps"].as_f64() { samples.push((format!("decode_tps:{key_prov}/{key_model}"), ts, v)); }
+                        if let Some(v) = r["ttft_ms"].as_f64() { samples.push((format!("ttft_ms:{key_prov}/{key_model}"), ts, v)); }
+                    }
+                    alerts.extend(agentguard_core::rules::check_drift(&samples, threshold));
+                }
+                Err(e) => eprintln!("Hinweis: keine Historie verfügbar ({e})"),
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"runs_analyzed": run_count, "threshold_pct": threshold, "alerts": alerts})).unwrap());
+                return;
+            }
+            println!("=== AgentGuard-Doctor: {0} Benchmark-Runs, Drift-Schwelle {1:.0}% ===", run_count, threshold);
+            if alerts.is_empty() { println!("Keine Alerts — Speicher, Temperatur und Drift sehen gut aus."); }
+            for a in &alerts { println!("[{}] {} — {} ({})", a.severity, a.rule, a.message, a.value); }
+            if run_count < 2 { println!("Tipp: Drift-Erkennung braucht mindestens 2 Benchmark-Runs ('agentguard bench')."); }
         }
     }
 }

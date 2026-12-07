@@ -500,6 +500,118 @@ async fn api_tune(Json(req): Json<TuneReq>) -> Response {
     }
 }
 
+// --- S1/S2/Doctor-Unterstützung: Katalog, Vergleich, Kosten, Drift (Wishlist #1/#4/#5/#6) ---
+
+async fn api_catalog(axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let hw = hardware::scan();
+    let task = params.get("task").cloned();
+    let ctx: usize = params.get("ctx").and_then(|v| v.parse().ok()).unwrap_or(8192);
+    let quality = params.get("quality").cloned().unwrap_or_else(|| "balanced".into());
+    let limit: usize = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(10);
+    let fits = agentguard_core::catalog::rank_models(&hw, task.as_deref(), ctx, &quality, limit);
+    let (_, budget_notes) = agentguard_core::catalog::vram_budget(&hw.gpus);
+    Json(serde_json::json!({
+        "hardware_vram_notes": budget_notes,
+        "fits": fits,
+        "engines": agentguard_core::catalog::engine_catalog(),
+        "basis": agentguard_core::catalog::THEORETICAL,
+    })).into_response()
+}
+
+async fn api_compare(axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let info = agentguard_core::tuning::detect_engine();
+    let hw = hardware::scan();
+    let ctx: usize = params.get("ctx").and_then(|v| v.parse().ok()).unwrap_or(8192);
+    let task = params.get("task").cloned();
+    let fits = agentguard_core::catalog::rank_models(&hw, task.as_deref(), ctx, "balanced", 10);
+    let current_entry = if info.model.is_empty() {
+        None
+    } else {
+        agentguard_core::catalog::search(&info.model).first().cloned()
+    };
+    Json(serde_json::json!({
+        "current": {
+            "engine": info.engine,
+            "service": info.service,
+            "model": info.model,
+            "host": info.host,
+            "port": info.port,
+            "config_path": info.config_path,
+        },
+        "current_catalog_entry": current_entry,
+        "alternatives": fits,
+        "engines": agentguard_core::catalog::engine_catalog(),
+        "basis": agentguard_core::catalog::THEORETICAL,
+    })).into_response()
+}
+
+async fn api_cost(axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let mut profile = agentguard_core::cost::CostProfile::default();
+    if let Some(v) = params.get("kwh").and_then(|x| x.parse().ok()) { profile.eur_per_kwh = v; }
+    if let Some(v) = params.get("watts").and_then(|x| x.parse().ok()) { profile.watts_under_load = v; }
+    if let Some(v) = params.get("hours").and_then(|x| x.parse().ok()) { profile.hours_per_day = v; }
+    if let Some(v) = params.get("price").and_then(|x| x.parse().ok()) { profile.hardware_price_eur = v; }
+    if let Some(v) = params.get("months").and_then(|x| x.parse().ok()) { profile.amortization_months = v; }
+    let tps: Option<f64> = match params.get("tps").and_then(|x| x.parse().ok()) {
+        Some(t) => Some(t),
+        None => match agentguard_core::history::init_history(&db_path()).await {
+            Ok(pool) => agentguard_core::history::latest_decode_tps(&pool).await.ok().flatten(),
+            Err(_) => None,
+        },
+    };
+    let mut out = serde_json::json!({
+        "profile": profile,
+        "monthly_electricity_eur": agentguard_core::cost::monthly_electricity(&profile),
+        "monthly_amortization_eur": agentguard_core::cost::monthly_amortization(&profile),
+        "monthly_total_eur": agentguard_core::cost::monthly_total(&profile),
+        "decode_tps": tps,
+        "basis": profile.basis,
+    });
+    if let Some(t) = tps {
+        out["cost_per_million_tokens_eur"] = serde_json::json!(agentguard_core::cost::cost_per_million_tokens(&profile, t));
+        if let Some(cp) = params.get("cloud_price").and_then(|x| x.parse().ok()) {
+            out["cloud_verdict"] = serde_json::to_value(agentguard_core::cost::compare_with_cloud(&profile, t, cp)).unwrap_or_default();
+        }
+    }
+    Json(out).into_response()
+}
+
+async fn api_doctor(axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    let threshold: f64 = params.get("threshold").and_then(|x| x.parse().ok()).unwrap_or(15.0);
+    let hw = hardware::scan();
+    let mut alerts: Vec<serde_json::Value> = Vec::new();
+    for a in agentguard_core::rules::check_memory(&hw) {
+        alerts.push(serde_json::json!({"rule": a.rule, "severity": a.severity, "message": a.message, "value": a.value}));
+    }
+    for a in agentguard_core::rules::check_temperature() {
+        alerts.push(serde_json::json!({"rule": a.rule, "severity": a.severity, "message": a.message, "value": a.value}));
+    }
+    let mut run_count = 0usize;
+    match agentguard_core::history::init_history(&db_path()).await {
+        Ok(pool) => {
+            let runs = agentguard_core::history::fetch(&pool, 500).await.unwrap_or_default();
+            run_count = runs.len();
+            let mut samples: Vec<(String, i64, f64)> = Vec::new();
+            for r in &runs {
+                let key_model = r["model"].as_str().unwrap_or("unknown");
+                let key_prov = r["provider"].as_str().unwrap_or("local");
+                let ts = r["measured_at"].as_i64().unwrap_or(0);
+                if let Some(v) = r["decode_tps"].as_f64() {
+                    samples.push((format!("decode_tps:{key_prov}/{key_model}"), ts, v));
+                }
+                if let Some(v) = r["ttft_ms"].as_f64() {
+                    samples.push((format!("ttft_ms:{key_prov}/{key_model}"), ts, v));
+                }
+            }
+            for a in agentguard_core::rules::check_drift(&samples, threshold) {
+                alerts.push(serde_json::json!({"rule": a.rule, "severity": a.severity, "message": a.message, "value": a.value}));
+            }
+        }
+        Err(e) => alerts.push(serde_json::json!({"rule": "db", "severity": "info", "message": format!("Keine Historie verfügbar: {e}"), "value": "-"})),
+    }
+    Json(serde_json::json!({"threshold_pct": threshold, "runs_analyzed": run_count, "alerts": alerts})).into_response()
+}
+
 fn app() -> Router {
     Router::new()
         .route("/", get(|| async { Html(INDEX) }))
@@ -525,6 +637,10 @@ fn app() -> Router {
         .route("/api/license/import", post(api_license_import))
         .route("/api/updates", get(api_updates))
         .route("/api/settings", get(api_settings))
+        .route("/api/catalog", get(api_catalog))
+        .route("/api/compare", get(api_compare))
+        .route("/api/cost", get(api_cost))
+        .route("/api/doctor", get(api_doctor))
         .route("/benchmarks", get(|| async { Html(BENCHMARKS) }))
         .route("/api/calculate", post(api_calculate))
         .route("/api/benchmarks", get(api_benchmarks))

@@ -12,6 +12,8 @@ pub mod license;
 pub mod endpoint;
 pub mod tuning;
 pub mod params;
+pub mod catalog;
+pub mod cost;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
