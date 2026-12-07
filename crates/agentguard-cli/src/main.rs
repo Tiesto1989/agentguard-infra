@@ -74,7 +74,7 @@ enum Command {
         gpu: u32,
         #[arg(long, default_value = "4096")]
         ctx: usize,
-        #[arg(long, default_value = "strata.service,llama-vision.service")]
+        #[arg(long, default_value = "")]
         stop_services: String,
         #[arg(long, default_value = "1000")]
         prompt_tokens: usize,
@@ -141,7 +141,6 @@ enum Command {
     },
     /// Download, verify and install a signed update (Ed25519 manifest + SHA-256 artifacts)
     Update {
-        #[arg(long, default_value = "http://127.0.0.1:8790")]
         #[arg(long, default_value = "")]
         url: String,
         #[arg(long, default_value = "stable")]
@@ -472,7 +471,9 @@ async fn main() {
             let hw = serde_json::to_value(hardware::scan()).unwrap();
             let mut providers = Vec::new();
             for a in all_adapters() {
-                providers.push(serde_json::json!({"name": a.name(), "status": a.detect().unwrap_or_else(|e| agentguard_providers::ProviderStatus { name: a.name().to_string(), found: false, version: None, endpoint: None, detected_via: vec![format!("error: {e:?}")] })}));
+                let status = a.detect().unwrap_or_else(|e| agentguard_providers::ProviderStatus { name: a.name().to_string(), found: false, version: None, endpoint: None, detected_via: vec![format!("error: {e:?}")] });
+                let health = a.health_check().unwrap_or_else(|e| agentguard_providers::HealthStatus { provider: a.name().to_string(), ok: false, latency_ms: None, details: format!("{e:?}") });
+                providers.push(serde_json::json!({"name": a.name(), "status": status, "health": health}));
             }
             let benches = match history::init_history(&db).await {
                 Ok(pool) => history::fetch(&pool, 50).await.unwrap_or_default(),

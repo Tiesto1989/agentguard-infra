@@ -36,7 +36,7 @@ pub fn report_json(hw: &Value, providers: &[Value], benchmarks: &[Value]) -> Str
 }
 
 pub fn report_markdown(hw: &Value, providers: &[Value], benchmarks: &[Value]) -> String {
-    let mut md = String::from("# AgentGuard Report\n\n");
+    let mut md = format!("# AgentGuard Report — v{}\n\n", crate::VERSION);
     md.push_str("## Hardware\n");
     if let (Some(cpu), Some(ram)) = (hw.get("cpu"), hw.get("ram")) {
         md.push_str(&format!("- CPU: {} ({} cores)\n", cpu["model"].as_str().unwrap_or("?"), cpu["cores"].as_u64().unwrap_or(0)));
@@ -50,7 +50,14 @@ pub fn report_markdown(hw: &Value, providers: &[Value], benchmarks: &[Value]) ->
     }
     md.push_str("## Providers\n");
     for p in providers {
-        md.push_str(&format!("- {}: {} (health: {})\n", p["name"].as_str().unwrap_or("?"), if p["status"]["found"].as_bool().unwrap_or(false) { "found" } else { "not found" }, p["health"]["ok"].as_bool().unwrap_or(false)));
+        let health = if p.get("health").is_none() {
+            "n/a".to_string()
+        } else if p["health"]["ok"].as_bool().unwrap_or(false) {
+            "ok".to_string()
+        } else {
+            "failed".to_string()
+        };
+        md.push_str(&format!("- {}: {} (health: {})\n", p["name"].as_str().unwrap_or("?"), if p["status"]["found"].as_bool().unwrap_or(false) { "found" } else { "not found" }, health));
     }
     md.push_str("## Benchmarks (measured)\n");
     for b in benchmarks {
@@ -88,7 +95,8 @@ mod tests {
         let md = report_markdown(&hw, &providers, &benches);
         assert!(md.contains("## Hardware") && md.contains("## Providers") && md.contains("## Benchmarks"));
         let html = report_html(&hw, &providers, &benches);
-        assert!(html.contains("<h1>AgentGuard Report</h1>"));
+        assert!(html.contains("<h1>AgentGuard Report"));
+        assert!(html.contains(&format!("v{}", crate::VERSION)));
         let json = report_json(&hw, &providers, &benches);
         assert!(json.contains("\"product\":\"AgentGuard\""));
     }
