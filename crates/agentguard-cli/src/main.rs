@@ -203,6 +203,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Optimierungs-Vorschläge als Dry-Run: was ändern, warum (Beweise), wie messen, wie rollen
+    Optimize {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -714,6 +719,37 @@ async fn main() {
             if alerts.is_empty() { println!("Keine Alerts — Speicher, Temperatur und Drift sehen gut aus."); }
             for a in &alerts { println!("[{}] {} — {} ({})", a.severity, a.rule, a.message, a.value); }
             if run_count < 2 { println!("Tipp: Drift-Erkennung braucht mindestens 2 Benchmark-Runs ('agentguard bench')."); }
+        }
+        Command::Optimize { json } => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "recommendations") => {}
+                _ => { eprintln!("feature 'recommendations' erfordert eine Basic-Lizenz (39 EUR). Aufruf: agentguard license-import --key <datei>"); std::process::exit(1); }
+            }
+            let hw = hardware::scan();
+            let last_decode = match history::init_history("agentguard.db").await {
+                Ok(pool) => history::latest_decode_tps(&pool).await.ok().flatten(),
+                Err(_) => None,
+            };
+            let recs = agentguard_core::optimizer::analyze(&hw, last_decode);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&recs).unwrap());
+                return;
+            }
+            println!("=== AgentGuard-Optimierung: Dry-Run (es wird NICHTS automatisch angewendet; Dienste wie strata.service werden nie automatisch neu gestartet) ===");
+            if recs.is_empty() { println!("Keine Optimierungen nötig — deine Konfiguration sieht gut aus."); }
+            for (i, r) in recs.iter().enumerate() {
+                println!("\n{}. [{}] {} (Stufe: {}, Risiko: {})", i + 1, r.id, r.area, r.stage, r.risk);
+                println!("   Ist:       {}", r.current_state);
+                println!("   Engpass:   {}", r.bottleneck);
+                println!("   Aktion:    {}", r.action);
+                println!("   Erwartung: {}", r.expected_effect);
+                println!("   Messung:   {}", r.measurement);
+                println!("   Rollback:  {}", r.rollback);
+                for e in &r.evidence { println!("   Beweis:     {}", e); }
+            }
+            if !recs.is_empty() {
+                println!("\nAnwenden: Vorschläge manuell umsetzen und mit 'agentguard bench' verifizieren. Geschlossener Loop (messen → behalten → rollback): 'agentguard tune' (GPU-1-Schutz, Pro-Lizenz).");
+            }
         }
     }
 }

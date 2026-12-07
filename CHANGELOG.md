@@ -7,6 +7,7 @@
 - CLI: `wizard` (S1: "what fits on my PC?"), `compare` (S2: current vs. catalog alternatives), `cost`, `doctor` — each behind its license feature gate
 - Server: `/api/catalog`, `/api/compare`, `/api/cost`, `/api/doctor` (stable JSON surface for agents/MCP)
 - Every optimizer recommendation now carries `evidence[]` (proofs, not claims)
+- CLI `optimize`: dry-run optimization proposals (what/why/proof/how-to-measure/how-to-rollback) — never auto-applies; system services are never restarted automatically
 - Fix: `license-issue` no longer pollutes stdout (verification info moved to stderr) — issued license files are directly usable
 
 ## 1.0.1
