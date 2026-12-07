@@ -19,13 +19,43 @@ pub struct RamInfo {
     pub available_mb: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct GpuInfo {
     pub vendor: String,
     pub name: String,
     pub vram_mb: Option<u64>,
     pub driver: Option<String>,
     pub source: String,
+    /// PCIe-Maximal-Generation (nvidia-smi pcie.link.gen.max / sysfs max_link_speed).
+    /// Achtung: gen.CURRENT runtert im Idle hoch — max ist der verlässliche Fähigkeitswert.
+    #[serde(default)]
+    pub pcie_gen_max: Option<u8>,
+    /// PCIe-Lanes (sysfs max_link_width / nvidia-smi pcie.link.width.current)
+    #[serde(default)]
+    pub pcie_width: Option<u8>,
+}
+
+/// Effiziente PCIe-Bandbreite pro Richtung (GB/s) aus Generation + Lanes.
+/// Gen1 = 0.25 GB/s/Lane, jede Generation verdoppelt (Encoding-Overhead ~2% abgezogen):
+/// Gen3 x16 ≈ 15.7, Gen4 x16 ≈ 31.3, Gen3 x4 ≈ 3.9 GB/s.
+pub fn pcie_bw_gbs(gen: Option<u8>, width: Option<u8>) -> Option<f64> {
+    let g = gen?;
+    if g == 0 { return None; }
+    let per_lane = 0.25 * (1u32 << (g - 1)) as f64 * 0.98;
+    Some(per_lane * width? as f64)
+}
+
+/// sysfs max_link_speed "16.0 GT/s PCIe" → Generation (2.5=1, 5=2, 8=3, 16=4, 32=5, 64=6)
+pub fn pcie_gen_from_gt_s(s: &str) -> Option<u8> {
+    let v: f64 = s.split_whitespace().next()?.parse().ok()?;
+    Some(match v {
+        x if x <= 2.5 => 1,
+        x if x <= 5.0 => 2,
+        x if x <= 8.0 => 3,
+        x if x <= 16.0 => 4,
+        x if x <= 32.0 => 5,
+        _ => 6,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,18 +128,23 @@ fn parse_kb(line: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits
+/// nvidia-smi --query-gpu=name,memory.total,driver_version,pcie.link.gen.max,pcie.link.width.current
+///          --format=csv,noheader,nounits
+/// PCIe-Spalten optional — das alte 3-Spalten-Format funktioniert weiterhin.
 pub fn parse_nvidia_smi_csv(s: &str) -> Vec<GpuInfo> {
     s.lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
             let parts: Vec<String> = l.split(',').map(|p| p.trim().to_string()).collect();
+            let num = |i: usize| parts.get(i).and_then(|v| v.parse::<u8>().ok());
             GpuInfo {
                 vendor: "nvidia".into(),
                 name: parts.get(0).cloned().unwrap_or_default(),
                 vram_mb: parts.get(1).and_then(|v| v.parse::<u64>().ok()),
                 driver: parts.get(2).cloned(),
                 source: "nvidia-smi".into(),
+                pcie_gen_max: num(3),
+                pcie_width: num(4),
             }
         })
         .collect()
@@ -147,19 +182,24 @@ pub fn parse_partitions(s: &str) -> Vec<DiskInfo> {
 }
 
 fn detect_gpus() -> Vec<GpuInfo> {
-    // 1) nvidia-smi if present (read-only query)
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args(["--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"])
-        .output()
-    {
-        if out.status.success() {
-            let gpus = parse_nvidia_smi_csv(&String::from_utf8_lossy(&out.stdout));
-            if !gpus.is_empty() {
-                return gpus;
+    // 1) nvidia-smi if present (read-only query) — PCIe-Spalten zuerst, Fallback ohne PCIe
+    for query in [
+        "name,memory.total,driver_version,pcie.link.gen.max,pcie.link.width.current",
+        "name,memory.total,driver_version",
+    ] {
+        if let Ok(out) = Command::new("nvidia-smi")
+            .args(["--query-gpu", query, "--format=csv,noheader,nounits"])
+            .output()
+        {
+            if out.status.success() {
+                let gpus = parse_nvidia_smi_csv(&String::from_utf8_lossy(&out.stdout));
+                if !gpus.is_empty() {
+                    return gpus;
+                }
             }
         }
     }
-    // 2) sysfs PCI vendor scan (read-only)
+    // 2) sysfs PCI vendor scan (read-only) inkl. PCIe-Link aus sysfs
     let mut gpus = Vec::new();
     if let Ok(devs) = fs::read_dir("/sys/bus/pci/devices") {
         for dev in devs.flatten() {
@@ -167,14 +207,22 @@ fn detect_gpus() -> Vec<GpuInfo> {
             let v = vendor.trim();
             let name = fs::read_to_string(dev.path().join("class")).unwrap_or_default();
             let devname = dev.file_name().to_string_lossy().to_string();
+            let (gen, width) = sysfs_pcie_link(&dev.path());
             match v {
-                "0x10de" => gpus.push(GpuInfo { vendor: "nvidia".into(), name: format!("NVIDIA PCI device {devname}"), vram_mb: None, driver: None, source: "sysfs-pci".into() }),
-                "0x1002" => gpus.push(GpuInfo { vendor: "amd".into(), name: format!("AMD PCI device {devname}"), vram_mb: None, driver: None, source: format!("sysfs-pci class {}", name.trim()) }),
+                "0x10de" => gpus.push(GpuInfo { vendor: "nvidia".into(), name: format!("NVIDIA PCI device {devname}"), vram_mb: None, driver: None, source: "sysfs-pci".into(), pcie_gen_max: gen, pcie_width: width }),
+                "0x1002" => gpus.push(GpuInfo { vendor: "amd".into(), name: format!("AMD PCI device {devname}"), vram_mb: None, driver: None, source: format!("sysfs-pci class {}", name.trim()), pcie_gen_max: gen, pcie_width: width }),
                 _ => {}
             }
         }
     }
     gpus
+}
+
+/// max_link_speed/max_link_width aus sysfs (read-only) — PCIe-Fähigkeit der GPU.
+fn sysfs_pcie_link(path: &std::path::Path) -> (Option<u8>, Option<u8>) {
+    let speed = fs::read_to_string(path.join("max_link_speed")).unwrap_or_default();
+    let width = fs::read_to_string(path.join("max_link_width")).unwrap_or_default();
+    (pcie_gen_from_gt_s(&speed), width.trim().parse::<u8>().ok())
 }
 
 pub fn scan() -> HardwareInventory {
@@ -225,6 +273,39 @@ mod tests {
         assert_eq!(gpus.len(), 2);
         assert_eq!(gpus[0].vram_mb, Some(10240));
         assert_eq!(gpus[0].driver, Some("550.105".into()));
+        // Alte 3-Spalten-Fixtures liefern keine PCIe-Werte (RTL-Kompatibilität)
+        assert_eq!(gpus[0].pcie_gen_max, None);
+        assert_eq!(gpus[0].pcie_width, None);
+    }
+
+    #[test]
+    fn hardware_parser_nvidia_pcie_columns() {
+        let fixture = "NVIDIA GeForce RTX 3080, 10240, 550.105, 4, 16\nNVIDIA GeForce RTX 2060, 6144, 550.105, 3, 16\n";
+        let gpus = parse_nvidia_smi_csv(fixture);
+        assert_eq!(gpus[0].pcie_gen_max, Some(4));
+        assert_eq!(gpus[0].pcie_width, Some(16));
+        assert_eq!(gpus[1].pcie_gen_max, Some(3));
+        assert_eq!(gpus[1].pcie_width, Some(16));
+    }
+
+    #[test]
+    fn hardware_pcie_bandwidth_math() {
+        let g4x16 = pcie_bw_gbs(Some(4), Some(16)).unwrap();
+        let g3x4 = pcie_bw_gbs(Some(3), Some(4)).unwrap();
+        assert!((g4x16 - 31.4).abs() < 0.5, "Gen4 x16 ≈ 31.5 GB/s, bekommen {g4x16}");
+        assert!((g3x4 - 3.9).abs() < 0.2, "Gen3 x4 ≈ 3.9 GB/s, bekommen {g3x4}");
+        assert!(g4x16 > 7.0 * g3x4, "Gen4 x16 muss deutlich schneller als Gen3 x4 sein");
+        assert!(pcie_bw_gbs(None, Some(16)).is_none());
+        assert!(pcie_bw_gbs(Some(4), None).is_none());
+    }
+
+    #[test]
+    fn hardware_pcie_gt_s_parsing() {
+        assert_eq!(pcie_gen_from_gt_s("16.0 GT/s PCIe"), Some(4));
+        assert_eq!(pcie_gen_from_gt_s("8.0 GT/s PCIe"), Some(3));
+        assert_eq!(pcie_gen_from_gt_s("2.5 GT/s PCIe"), Some(1));
+        assert_eq!(pcie_gen_from_gt_s(""), None);
+        assert_eq!(pcie_gen_from_gt_s("[UNAVAILABLE]"), None);
     }
 
     #[test]

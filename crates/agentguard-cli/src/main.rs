@@ -581,8 +581,11 @@ async fn main() {
                 return;
             }
             println!("=== AgentGuard-Wizard: Was passt auf deinen PC? ===");
-            let gpus: Vec<String> = hw.gpus.iter().map(|g| format!("{} ({} MB VRAM)", g.name, g.vram_mb.map(|v| v.to_string()).unwrap_or_else(|| "?".into()))).collect();
-            println!("GPU: {} | RAM: {} MB gesamt, {} MB verfügbar", gpus.join(", "), hw.ram.total_mb, hw.ram.available_mb);
+            let hint = fits.first().map(|f| f.weight_gb);
+            for g in &hw.gpus {
+                println!("GPU: {}", agentguard_core::catalog::gpu_line(g, hint));
+            }
+            println!("RAM: {} MB gesamt, {} MB verfügbar", hw.ram.total_mb, hw.ram.available_mb);
             if fits.is_empty() {
                 println!("Kein Modell passt auf diese Hardware. Tipps: --ctx 4096 (kleinerer Kontext) oder CPU-Offload über llama.cpp (langsamer).");
             } else {

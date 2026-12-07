@@ -114,7 +114,7 @@ mod tests {
         HardwareInventory {
             cpu: CpuInfo { model: "t".into(), vendor: "x".into(), cores: 2, arch: "x86_64".into() },
             ram: RamInfo { total_mb: 16000, available_mb: avail },
-            gpus: vec![GpuInfo { vendor: "nvidia".into(), name: "G".into(), vram_mb: Some(10000), driver: None, source: "t".into() }],
+            gpus: vec![GpuInfo { vendor: "nvidia".into(), name: "G".into(), vram_mb: Some(10000), driver: None, source: "t".into(), ..Default::default() }],
             disks: vec![DiskInfo { device: "sda".into(), size_mb: 100000 }],
             os: OsInfo { kernel: "6".into(), distro: "T".into() },
             scanned_at_epoch: 0,

@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased (feature branch, post-1.0.2)
+- PCIe/topology awareness: hardware scan reads `pcie.link.gen.max` + `pcie.link.width.current` (two-query fallback for older drivers, sysfs for AMD); new rules `rec-topo-single-gpu` (never split when a model fits the largest single GPU) and `rec-topo-weak-link` (warns below 10 GB/s, e.g. PCIe 3 x4 ≈ 3.9 GB/s)
+- Engine support matrix (`EngineSupport`): per-model llama.cpp / ollama-library-tag / strata (experimental, "test only") — surfaced in catalog JSON and wizard output
+- GPU reference tier table (~45 SKUs, 2019–2026) with memory bandwidth and size-aware theoretical tok/s hints (overhead-bound for small models, bandwidth-bound for large); all hints marked theoretical, measured values come exclusively from `agentguard bench`
+- Wizard GPU lines now show PCIe generation/width, bandwidth, tier and a per-model tok/s hint
 - Model & engine catalog (`catalog.rs`): 25 models × quant variants, 5 engines, VRAM-budget fit + score ranking — all values marked `basis="theoretical"` until benchmark-verified
 - Cost model (`cost.rs`): local inference vs. cloud in EUR (electricity + amortization), env overrides (`AGENTGUARD_EUR_KWH`, `AGENTGUARD_HW_W`, `AGENTGUARD_HOURS`, `AGENTGUARD_HW_PRICE`, `AGENTGUARD_AMORT_MONTHS`)
 - Direction-aware drift detection (`rules::check_drift`): latency metrics (ttft_ms, *_latency) improve when falling, throughput (decode_tps) when rising; 1× threshold = warning, 2× = critical
