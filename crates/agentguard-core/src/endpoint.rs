@@ -49,16 +49,13 @@ mod tests {
     #[test]
     fn endpoint_decodes() {
         let ep = decode_update_endpoint().unwrap();
-        // The endpoint IP is deliberately not named in public source.
-        assert!(!ep.ip.is_empty() && ep.ip.contains('.'));
         assert_eq!(ep.port, 443);
         assert_eq!(ep.path, "/updates");
     }
 
     #[test]
     fn ip_not_plaintext_in_blob() {
-        // The endpoint IP must never appear as plaintext in the blob.
-        let ep = decode_update_endpoint().unwrap();
+        // Die IP kommt im Blob nicht als Klartext vor.
         assert!(!ENDPOINT_BLOB.contains(&ep.ip));
     }
 

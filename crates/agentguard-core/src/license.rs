@@ -68,6 +68,53 @@ pub fn feature_allowed(signed: &SignedLicense, feature: &str) -> bool {
     features_for(&signed.license.tier).iter().any(|f| f == feature)
 }
 
+/// Importiere eine signierte Lizenz aus einem JSON-String, validiere sie
+/// offline (Signatur + Ablauf + Tier) und gib das validierte Objekt zurück.
+/// Speichert nichts selbst — der Aufrufer entscheidet, wohin die Datei geschrieben wird.
+pub fn import_license(json_str: &str, trusted: &VerifyingKey, now_epoch: u64) -> Result<SignedLicense, String> {
+    let signed: SignedLicense = serde_json::from_str(json_str)
+        .map_err(|e| format!("invalid license JSON: {e}"))?;
+    validate(&signed, trusted, now_epoch)?;
+    Ok(signed)
+}
+
+/// Löse den Speicherpfad für die aktive Lizenz auf (Reihenfolge:
+/// 1. AGENTGUARD_LICENSE Env, 2. ./license.json, 3. ~/.agentguard/license.json).
+pub fn default_license_path() -> String {
+    if let Ok(p) = std::env::var("AGENTGUARD_LICENSE") {
+        return p;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let explicit = format!("{home}/.agentguard/license.json");
+    if std::path::Path::new(&explicit).exists() {
+        return explicit;
+    }
+    "license.json".to_string()
+}
+
+/// Schreibe eine signierte Lizenz als JSON an den Standard-Lizenzpfad.
+pub fn save_license(signed: &SignedLicense) -> Result<(), String> {
+    let path = default_license_path();
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create license dir: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(signed)
+        .map_err(|e| format!("license serialization failed: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| format!("cannot write license to {path}: {e}"))?;
+    Ok(())
+}
+
+/// Lade und valideiere die Lizenz vom Standardpfad (ohne expliziten Pfad-Argument).
+pub fn load_default_license(trusted: &VerifyingKey, now_epoch: u64) -> Result<SignedLicense, String> {
+    let path = default_license_path();
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| format!("no license file at {path}"))?;
+    let signed: SignedLicense = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid license JSON: {e}"))?;
+    validate(&signed, trusted, now_epoch)?;
+    Ok(signed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

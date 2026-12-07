@@ -117,8 +117,14 @@ enum Command {
         #[arg(long, default_value = "agentguard.db")]
         db: String,
     },
-    /// Validate an offline Ed25519 license key and print the feature matrix
+    /// Validate an offline Ed25519 license key and print the feature matrix.
+    /// If --key points to a signed license file, it is imported and stored as the active license.
     License {
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// Import a signed license file and store it as the active license (offline validation).
+    LicenseImport {
         #[arg(long)]
         key: String,
     },
@@ -155,9 +161,17 @@ async fn main() {
     let cli = Cli::parse();
     match cli.command {
         Command::Scan => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "cli") => {}
+                _ => { eprintln!("feature 'cli' requires a Starter license (19 EUR). Run: agentguard license-import --key <file>"); std::process::exit(1); }
+            }
             println!("{}", serde_json::to_string_pretty(&hardware::scan()).unwrap());
         }
         Command::Providers => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "cli") => {}
+                _ => { eprintln!("feature 'cli' requires a Starter license (19 EUR). Run: agentguard license-import --key <file>"); std::process::exit(1); }
+            }
             let mut out = Vec::new();
             for a in all_adapters() {
                 out.push(serde_json::json!({
@@ -315,15 +329,58 @@ async fn main() {
             println!("public key for verification: {}", signer.verifying_key().to_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
         }
         Command::License { key } => {
-            match load_license(Some(&key)) {
-                Some(l) => {
-                    println!("license valid: tier {}, features: {:?}", l.license.tier, agentguard_core::license::features_for(&l.license.tier));
+            match key {
+                Some(path) => {
+                    match load_license(Some(&path)) {
+                        Some(l) => {
+                            println!("license valid: tier {}, features: {:?}", l.license.tier, agentguard_core::license::features_for(&l.license.tier));
+                            println!("active license imported from {path}");
+                        }
+                        None => println!("no valid license found at {path}"),
+                    }
                 }
-                None => println!("no valid license found (set AGENTGUARD_LICENSE=<signed-license.json> or --key). Starter features only."),
+                None => {
+                    match load_license(None) {
+                        Some(l) => {
+                            println!("active license: tier {}, features: {:?}", l.license.tier, agentguard_core::license::features_for(&l.license.tier));
+                            println!("stored at: {}", agentguard_core::license::default_license_path());
+                        }
+                        None => println!("no active license found. Starter features only. Run: agentguard license-import --key <signed-license.json>"),
+                    }
+                }
             }
-            let _ = key;
+        }
+        Command::LicenseImport { key } => {
+            let hb = hex_bytes(TRUSTED_LICENSE_KEY);
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&hb);
+            let vk = match ed25519_dalek::VerifyingKey::from_bytes(&arr) {
+                Ok(k) => k,
+                Err(_) => { eprintln!("embedded vendor key invalid"); std::process::exit(1); }
+            };
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            let text = std::fs::read_to_string(&key)
+                .map_err(|e| eprintln!("cannot read license file {key}: {e}"))
+                .unwrap_or_else(|_| std::process::exit(1));
+            match agentguard_core::license::import_license(&text, &vk, now) {
+                Ok(signed) => {
+                    if let Err(e) = agentguard_core::license::save_license(&signed) {
+                        eprintln!("{e}"); std::process::exit(1);
+                    }
+                    println!("license imported and stored: tier {}, expires {}", signed.license.tier, signed.license.expires_at_epoch);
+                    println!("features: {:?}", agentguard_core::license::features_for(&signed.license.tier));
+                }
+                Err(e) => {
+                    eprintln!("license import failed: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         Command::Update { url, channel, install_dir, public_key, rollback } => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "auto_updates") => {}
+                _ => { eprintln!("feature 'auto_updates' requires a Pro license (129 EUR). Run: agentguard license-import --key <file>"); std::process::exit(1); }
+            }
             if rollback {
                 let prev = std::fs::read_to_string(format!("{install_dir}/previous_version")).unwrap_or_default();
                 if prev.is_empty() { eprintln!("no previous version to roll back to"); std::process::exit(1); }
@@ -408,6 +465,10 @@ async fn main() {
             println!("update installed: {} (channel {}, {} artifacts, signature verified)", signed.manifest.version, signed.manifest.channel, signed.manifest.artifacts.len());
         }
         Command::Report { format, db } => {
+            match load_license(None) {
+                Some(l) if agentguard_core::license::feature_allowed(&l, "json_report") => {}
+                _ => { eprintln!("feature 'json_report' requires a Starter license (19 EUR). Run: agentguard license-import --key <file>"); std::process::exit(1); }
+            }
             let hw = serde_json::to_value(hardware::scan()).unwrap();
             let mut providers = Vec::new();
             for a in all_adapters() {

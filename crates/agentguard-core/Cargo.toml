@@ -1,6 +1,6 @@
 [package]
 name = "agentguard-core"
-version = "0.1.0-alpha"
+version = "1.0.2"
 edition = "2021"
 
 [dependencies]

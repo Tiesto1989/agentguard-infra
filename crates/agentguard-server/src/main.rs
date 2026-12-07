@@ -12,6 +12,9 @@ use agentguard_providers::adapters::all_adapters;
 use agentguard_core::http::{http_get, http_post_json};
 use agentguard_providers::ProviderAdapter;
 
+// Vendor public key (public by design; same key as CLI, embedded for offline validation).
+const TRUSTED_LICENSE_KEY: &str = "e43db3df630c99f71124df582199078ea1f10770c81ef3e1e1d0b6c5aa381c09";
+
 const INDEX: &str = include_str!("../assets/index.html");
 const INFRA: &str = include_str!("../assets/infra.html");
 const PROVIDERS: &str = include_str!("../assets/providers.html");
@@ -31,14 +34,24 @@ const I18N: &str = include_str!("../assets/i18n.js");
 const TUNING: &str = include_str!("../assets/tuning.html");
 
 fn board_path() -> String {
-    std::env::var("AGENTGUARD_KANBAN").unwrap_or_else(|_| {
-        for candidate in ["kanban/board.json", "../kanban/board.json", "../../kanban/board.json"] {
-            if std::path::Path::new(candidate).exists() {
-                return candidate.to_string();
-            }
+    // Absoluter Pfad bevorzugt, dann relative Fallbacks
+    if let Ok(p) = std::env::var("AGENTGUARD_KANBAN") {
+        if std::path::Path::new(&p).exists() {
+            return p;
         }
-        "kanban/board.json".to_string()
-    })
+    }
+    let candidates = [
+        "/home/fenris/projects/agentguard/kanban/board.json",
+        "kanban/board.json",
+        "../kanban/board.json",
+        "../../kanban/board.json",
+    ];
+    for candidate in &candidates {
+        if std::path::Path::new(candidate).exists() {
+            return candidate.to_string();
+        }
+    }
+    candidates[0].to_string()
 }
 
 async fn health() -> &'static str {
@@ -107,6 +120,20 @@ async fn api_benchmarks() -> Response {
 }
 
 async fn api_benchmark_run(Json(req): Json<BenchReq>) -> Response {
+    // Lizenz-Check: benchmark_engine ab Advanced
+    let hb = TRUSTED_LICENSE_KEY;
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&hex_bytes(hb));
+    let vk = match ed25519_dalek::VerifyingKey::from_bytes(&arr) {
+        Ok(k) => k,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "embedded vendor key invalid"}))).into_response(),
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    match agentguard_core::license::load_default_license(&vk, now) {
+        Ok(l) if agentguard_core::license::feature_allowed(&l, "benchmark_engine") => {}
+        _ => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "feature 'benchmark_engine' requires an Advanced license (79 EUR)"}))).into_response(),
+    }
+
     let target = agentguard_core::benchmark::BenchmarkTarget {
         provider: "local".into(),
         host: req.host,
@@ -266,7 +293,47 @@ async fn api_security() -> Json<Vec<serde_json::Value>> {
 
 async fn api_license() -> Json<serde_json::Value> {
     let tiers: Vec<serde_json::Value> = ["starter", "basic", "advanced", "pro", "complete"].iter().map(|t| serde_json::json!({"name": t, "price_eur": agentguard_core::license::price_eur(t), "devices": agentguard_core::license::device_limit(t), "features": agentguard_core::license::features_for(t)})).collect();
-    Json(serde_json::json!({"tiers": tiers, "active": false, "note": "Lizenzprüfung läuft über die CLI (AGENTGUARD_LICENSE)"}))
+    let hb = TRUSTED_LICENSE_KEY;
+    let mut arr = [0u8; 32];
+    let hb_bytes = hex_bytes(hb);
+    arr.copy_from_slice(&hb_bytes);
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&arr).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let active = match agentguard_core::license::load_default_license(&vk, now) {
+        Ok(l) => serde_json::json!({"tier": l.license.tier, "features": agentguard_core::license::features_for(&l.license.tier), "expires_at": l.license.expires_at_epoch, "valid": true}),
+        Err(_) => serde_json::json!({"tier": null, "features": [], "expires_at": null, "valid": false}),
+    };
+    Json(serde_json::json!({"tiers": tiers, "active": active}))
+}
+
+#[derive(serde::Deserialize)]
+struct LicenseImportReq {
+    license_json: String,
+}
+
+async fn api_license_import(Json(req): Json<LicenseImportReq>) -> Response {
+    let hb = TRUSTED_LICENSE_KEY;
+    let mut arr = [0u8; 32];
+    let hb_bytes = hex_bytes(hb);
+    arr.copy_from_slice(&hb_bytes);
+    let vk = match ed25519_dalek::VerifyingKey::from_bytes(&arr) {
+        Ok(k) => k,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "embedded vendor key invalid"}))).into_response(),
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    match agentguard_core::license::import_license(&req.license_json, &vk, now) {
+        Ok(signed) => {
+            if let Err(e) = agentguard_core::license::save_license(&signed) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
+            }
+            Json(serde_json::json!({"status": "imported", "tier": signed.license.tier, "features": agentguard_core::license::features_for(&signed.license.tier)})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+fn hex_bytes(s: &str) -> Vec<u8> {
+    s.as_bytes().chunks(2).filter_map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect()
 }
 
 async fn api_updates() -> Response {
@@ -342,6 +409,20 @@ fn default_ngl() -> u32 { 99 }
 fn default_mode() -> String { "standard".into() }
 
 async fn api_tune(Json(req): Json<TuneReq>) -> Response {
+    // Lizenz-Check: auto_optimization ab Pro
+    let hb = TRUSTED_LICENSE_KEY;
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&hex_bytes(hb));
+    let vk = match ed25519_dalek::VerifyingKey::from_bytes(&arr) {
+        Ok(k) => k,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "embedded vendor key invalid"}))).into_response(),
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    match agentguard_core::license::load_default_license(&vk, now) {
+        Ok(l) if agentguard_core::license::feature_allowed(&l, "auto_optimization") => {}
+        _ => return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "feature 'auto_optimization' requires a Pro license (129 EUR)"}))).into_response(),
+    }
+
     let model = req.model.clone();
     let port = req.port;
     let ctx = req.ctx;
@@ -441,6 +522,7 @@ fn app() -> Router {
         .route("/api/transactions/demo", post(api_transactions_demo))
         .route("/api/security", get(api_security))
         .route("/api/license", get(api_license))
+        .route("/api/license/import", post(api_license_import))
         .route("/api/updates", get(api_updates))
         .route("/api/settings", get(api_settings))
         .route("/benchmarks", get(|| async { Html(BENCHMARKS) }))
@@ -468,12 +550,12 @@ fn app() -> Router {
         .route("/shots/backup.png", get(|| async { serve_file("artifacts/backup.png", "image/png") }))
         .route("/shots/security.png", get(|| async { serve_file("artifacts/security.png", "image/png") }))
         .route("/shots/license.png", get(|| async { serve_file("artifacts/license.png", "image/png") }))
-        .route("/download/agentguard-starter-1.0.1.tar.gz", get(|| async { serve_file("release/artifacts/agentguard-starter-1.0.1.tar.gz", "application/gzip") }))
-        .route("/download/agentguard-basic-1.0.1.tar.gz", get(|| async { serve_file("release/artifacts/agentguard-basic-1.0.1.tar.gz", "application/gzip") }))
-        .route("/download/agentguard-advanced-1.0.1.tar.gz", get(|| async { serve_file("release/artifacts/agentguard-advanced-1.0.1.tar.gz", "application/gzip") }))
-        .route("/download/agentguard-pro-1.0.1.tar.gz", get(|| async { serve_file("release/artifacts/agentguard-pro-1.0.1.tar.gz", "application/gzip") }))
-        .route("/download/agentguard-complete-1.0.1.tar.gz", get(|| async { serve_file("release/artifacts/agentguard-complete-1.0.1.tar.gz", "application/gzip") }))
-        .route("/download/agentguard-1.0.1-amd64.deb", get(|| async { serve_file("release/artifacts/agentguard-1.0.1-amd64.deb", "application/vnd.debian.binary-package") }))
+        .route("/download/agentguard-starter-1.0.2.tar.gz", get(|| async { serve_file("release/artifacts/agentguard-starter-1.0.2.tar.gz", "application/gzip") }))
+        .route("/download/agentguard-basic-1.0.2.tar.gz", get(|| async { serve_file("release/artifacts/agentguard-basic-1.0.2.tar.gz", "application/gzip") }))
+        .route("/download/agentguard-advanced-1.0.2.tar.gz", get(|| async { serve_file("release/artifacts/agentguard-advanced-1.0.2.tar.gz", "application/gzip") }))
+        .route("/download/agentguard-pro-1.0.2.tar.gz", get(|| async { serve_file("release/artifacts/agentguard-pro-1.0.2.tar.gz", "application/gzip") }))
+        .route("/download/agentguard-complete-1.0.2.tar.gz", get(|| async { serve_file("release/artifacts/agentguard-complete-1.0.2.tar.gz", "application/gzip") }))
+        .route("/download/agentguard-1.0.2-amd64.deb", get(|| async { serve_file("release/artifacts/agentguard-1.0.2-amd64.deb", "application/vnd.debian.binary-package") }))
         .route("/download/SHA256SUMS", get(|| async { serve_file("release/artifacts/SHA256SUMS", "text/plain") }))
         .route("/download/manifest-stable.json", get(|| async { serve_file("release/artifacts/manifest-stable.json", "application/json") }))
         .route("/health", get(health))

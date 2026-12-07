@@ -12,7 +12,7 @@ pub mod license;
 pub mod endpoint;
 pub mod tuning;
 pub mod params;
-pub const VERSION: &str = "0.1.0-alpha";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
 mod tests {
