@@ -56,6 +56,7 @@ mod tests {
     #[test]
     fn ip_not_plaintext_in_blob() {
         // Die IP kommt im Blob nicht als Klartext vor.
+        let ep = decode_update_endpoint().unwrap();
         assert!(!ENDPOINT_BLOB.contains(&ep.ip));
     }
 
