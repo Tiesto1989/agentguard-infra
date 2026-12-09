@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agentguard-cli"
-version = "1.0.2"
+version = "1.2.1"
 dependencies = [
  "agentguard-core",
  "agentguard-providers",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "agentguard-core"
-version = "1.0.2"
+version = "1.2.1"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "agentguard-providers"
-version = "1.0.2"
+version = "1.2.1"
 dependencies = [
  "agentguard-core",
  "serde",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "agentguard-server"
-version = "1.0.2"
+version = "1.2.1"
 dependencies = [
  "agentguard-core",
  "agentguard-providers",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "agentguard-updater"
-version = "1.0.2"
+version = "1.2.1"
 dependencies = [
  "agentguard-core",
  "axum",

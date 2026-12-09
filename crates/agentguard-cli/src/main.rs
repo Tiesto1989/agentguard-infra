@@ -59,6 +59,13 @@ enum Command {
         max_output_tokens: usize,
         #[arg(long)]
         pause: bool,
+        /// Valider Stress-Needle-Benchmark: großes Kontextfenster + vergrabene
+        /// geheime Nummer + Arithmetik — realer Speed, Logic und Needle in einem Lauf.
+        #[arg(long)]
+        stress: bool,
+        /// Stress-Kontextgröße (Wort-Budget, ~1,3 Tokens/Wort).
+        #[arg(long = "context-tokens", default_value = "16384")]
+        context_tokens: usize,
         #[arg(long, default_value = "agentguard.db")]
         db: String,
     },
@@ -95,6 +102,10 @@ enum Command {
         ngl: u32,
         #[arg(long, default_value = "1000")]
         prompt_tokens: usize,
+        /// Wort-Budget für den validen Stress-Needle-Benchmark (Strata-Messung):
+        /// großes Kontextfenster + vergrabene Nummer + Arithmetik in einem Lauf.
+        #[arg(long = "stress-tokens", default_value = "16384")]
+        stress_tokens: usize,
         #[arg(long, default_value = "200")]
         max_output: usize,
         #[arg(long, default_value = "1")]
@@ -109,6 +120,75 @@ enum Command {
         apply: bool,
         #[arg(long, default_value = "false")]
         rollback: bool,
+        /// Dienste, deren Neustart in diesem Lauf erlaubt ist (mehrfach angebbar,
+        /// z. B. --approve-restart strata). Ohne Freigabe wird strata.service
+        /// weder getunt noch zurückgerollt (S3-Apply-Loop, geschützte Unit).
+        #[arg(long = "approve-restart", value_name = "SERVICE")]
+        approve_restart: Vec<String>,
+        /// Agentenunabhängiger Completion-Trigger: Shell-Kommando, das nach
+        /// Abschluss des Laufs ausgeführt wird (weckt den orchestrierenden
+        /// Agenten oder erledigt Nacharbeit — funktioniert mit jeder
+        /// Agenten-Runtime). Alternative: Env AGENTGUARD_ON_COMPLETE.
+        #[arg(long = "on-complete", value_name = "CMD")]
+        on_complete: Option<String>,
+        /// Result-JSON in diese Datei schreiben
+        /// (Default: ~/.local/state/agentguard/tune-result.json)
+        #[arg(long = "result-file", value_name = "PATH")]
+        result_file: Option<String>,
+        /// Detached ausführen (setsid): sofort zurückkehren, der Lauf läuft
+        /// unabhängig vom aufrufenden Agenten/der Session weiter.
+        #[arg(long)]
+        detach: bool,
+        /// Feste Vorgaben, die auf jeden Fall gesetzt bleiben (mehrfach
+        /// angebbar, z. B. --require --max-context=131072 --require --kv=int8
+        /// --require --effort=high). Gepinnte Parameter werden nie geswept;
+        /// unbekannte Flags brechen den Lauf ab, bevor etwas geschrieben wird.
+        #[arg(long = "require", value_name = "FLAG=***", allow_hyphen_values = true)]
+        require: Vec<String>,
+        /// Sweept NUR diese Parameter (kommagetrennt, z. B.
+        /// --only --spec,--prefill). Gezielter Mini-Sweep statt Blindem Full-
+        /// Run (Lehre 09.12.: 151 Trials → 0 verifizierte Gewinne). Unbekannte
+        /// Flags brechen ab, bevor etwas geschrieben wird.
+        #[arg(long, value_name = "FLAGS", value_delimiter = ',', allow_hyphen_values = true)]
+        only: Vec<String>,
+        /// 1.2.1: KV-Trade-off (Sub-int8: k8v4/q4_0) automatisch übernehmen,
+        /// wenn Needle+Logik passen und echter Decode-Gewinn (> 5 %) da ist.
+        /// Ohne Flag: nur Vorschlag mit Zahlen — Entscheidung via --require.
+        #[arg(long = "allow-kv-tradeoff")]
+        allow_kv_tradeoff: bool,
+    },
+    /// Tuneable-Parameter-Registry pro Engine listen (Flags, Werte, Bedeutung).
+    Params {
+        #[arg(long, default_value = "strata")]
+        engine: String,
+    },
+    /// TX-Audit: Live-Profil vs. Transaktions-Log, verwaiste Snapshots,
+    /// dirty-Warnung + Restore-Empfehlung (rein lesend, Exit 2 bei Befund).
+    Audit {
+        #[arg(long, default_value = "")]
+        profile: String,
+        #[arg(long, default_value = "")]
+        log: String,
+    },
+    /// Modell-Empfehlung nach Hardware (F2-A): Fit-Ranking aus
+    /// catalog::rank_models, optional nach Task/Qualität gefiltert.
+    /// Rein lesend — kein Live-Service wird angefasst.
+    Models {
+        /// Task: chat, coding, reasoning, documents, vision, translation, agent
+        #[arg(long, default_value = "")]
+        task: String,
+        /// Qualitätspräferenz: balanced, high, speed
+        #[arg(long, default_value = "balanced")]
+        quality: String,
+        /// Kontextfenster für die KV-Schätzung
+        #[arg(long, default_value_t = 131072)]
+        ctx: usize,
+        /// Anzahl Empfehlungen
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        /// Nur die n-te erkannte GPU (0-basiert) für die Fit-Rechnung nutzen
+        #[arg(long)]
+        gpu: Option<usize>,
     },
     /// Export combined report
     Report {
@@ -210,6 +290,31 @@ enum Command {
     },
 }
 
+/// Agentenunabhängiger Completion-Trigger: Result-JSON in eine stabile Datei
+/// schreiben und das Weck-Kommando des Orchestrators ausführen (falls
+/// angegeben). Unabhängig von jeder Agenten-Runtime — funktioniert mit Hermes,
+/// Claude Code, OpenCode, Codex & Co., weil Dateisystem + Shell genügen.
+fn finish_tune_run(res_json: &str, result_file: Option<&str>, on_complete: Option<&str>) {
+    println!("{res_json}");
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let default_path = format!("{home}/.local/state/agentguard/tune-result.json");
+    let path = result_file.map(|s| s.to_string()).unwrap_or(default_path);
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    match std::fs::write(&path, res_json) {
+        Ok(()) => eprintln!("result file: {path}"),
+        Err(e) => eprintln!("result file not writable ({path}): {e}"),
+    }
+    if let Some(cmd) = on_complete.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        eprintln!("on-complete trigger: {cmd}");
+        match std::process::Command::new("sh").args(["-c", cmd]).status() {
+            Ok(st) => eprintln!("on-complete exit: {:?}", st.code()),
+            Err(e) => eprintln!("on-complete failed: {e}"),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -236,12 +341,27 @@ async fn main() {
             }
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
         }
-        Command::Bench { host, port, model, prompt_tokens, max_output_tokens, pause, db } => {
+        Command::Bench { host, port, model, prompt_tokens, max_output_tokens, pause, stress, context_tokens, db } => {
             match load_license(None) {
                 Some(l) if agentguard_core::license::feature_allowed(&l, "benchmark_engine") => {}
                 _ => { eprintln!("feature 'benchmark_engine' requires an Advanced license (79 EUR). Run: agentguard license --key <file>"); std::process::exit(1); }
             }
             let target = BenchmarkTarget { provider: "local".into(), host, port, path: "/v1/chat/completions".into(), model };
+            if stress {
+                // Valider Stress-Needle-Lauf: reine Messung — keine Restarts,
+                // keine Config-Änderungen, kein DB-Eintrag (Diagnostik-Tool).
+                match agentguard_core::benchmark::run_stress_benchmark(&target, context_tokens, max_output_tokens, 300_000) {
+                    Ok(run) => {
+                        println!("{}", serde_json::to_string_pretty(&run).unwrap());
+                        println!(
+                            "needle_hit={} logic_hit={} decode_tps={:.1} prefill_tps={:.0} ttft_ms={:.0} prompt_tokens_est={}",
+                            run.needle_hit, run.logic_hit, run.decode_tps, run.prefill_tps, run.ttft_ms, run.prompt_tokens_est
+                        );
+                    }
+                    Err(e) => eprintln!("stress benchmark failed: {e}"),
+                }
+                return;
+            }
             let run_result = if pause {
                 run_benchmark_paused(&target, prompt_tokens, max_output_tokens, 60_000)
             } else {
@@ -278,7 +398,84 @@ async fn main() {
                 Err(e) => eprintln!("baseline failed: {e}"),
             }
         }
-        Command::Tune { model, port, ctx, ngl, prompt_tokens, max_output, gpu, passes, engine, mode, apply, rollback } => {
+        // Tuneable-Parameter-Registry listen (F4: users need to know which
+        // flags exist before they can pin them with --require).
+        Command::Params { engine } => {
+            let ps = agentguard_core::params::params_for(&engine);
+            if ps.is_empty() {
+                eprintln!("Unbekannte Engine '{engine}' — verfügbar: strata, llama.cpp, ollama");
+                std::process::exit(1);
+            }
+            for p in ps {
+                println!("{:<26} {:<6} {:<30} {}", p.flag, p.value_type, p.candidates.join("|"), p.meaning);
+            }
+        }
+        // B1: TX-Audit — dirty Profil / verwaiste Snapshots erkennen,
+        // bevor der nächste Lauf sie überschreibt. Rein lesend.
+        Command::Audit { profile, log } => {
+            let prof = if profile.is_empty() {
+                agentguard_core::tuning::detect_engine().config_path.unwrap_or_default()
+            } else {
+                profile
+            };
+            if prof.is_empty() {
+                eprintln!("Kein Strata-Profil gefunden");
+                std::process::exit(1);
+            }
+            let lp = if log.is_empty() { agentguard_core::transaction::default_log_path() } else { log };
+            match agentguard_core::transaction::doctor(&prof, &lp) {
+                Ok(rep) => {
+                    print!("{}", rep.render());
+                    if rep.dirty || !rep.orphan_snapshots.is_empty() {
+                        std::process::exit(2);
+                    }
+                }
+                Err(e) => { eprintln!("doctor: {e}"); std::process::exit(1); }
+            }
+        }
+        // F2-A: Modell-Empfehlung aus Hardware-Fit — read-only Ranking,
+        // kein Live-Service-Tausch, kein Restart.
+        Command::Models { task, quality, ctx, limit, gpu } => {
+            const QUALITIES: [&str; 3] = ["balanced", "high", "speed"];
+            const TASKS: [&str; 7] = ["chat", "coding", "reasoning", "documents", "vision", "translation", "agent"];
+            if !QUALITIES.contains(&quality.as_str()) {
+                eprintln!("Unbekannte Qualität '{quality}' — verfügbar: {}", QUALITIES.join(", "));
+                std::process::exit(1);
+            }
+            if !task.is_empty() && !TASKS.contains(&task.as_str()) {
+                eprintln!("Unbekannter Task '{task}' — verfügbar: {}", TASKS.join(", "));
+                std::process::exit(1);
+            }
+            let mut hw = agentguard_core::hardware::scan();
+            if let Some(idx) = gpu {
+                if idx >= hw.gpus.len() {
+                    eprintln!("GPU {idx} nicht gefunden (erkannt: {})", hw.gpus.len());
+                    std::process::exit(1);
+                }
+                let g = hw.gpus.remove(idx);
+                hw.gpus = vec![g];
+            }
+            let task_opt = if task.is_empty() { None } else { Some(task.as_str()) };
+            let ranked = agentguard_core::catalog::rank_models(&hw, task_opt, ctx, &quality, limit);
+            if ranked.is_empty() {
+                println!("Kein Modell passt in dieses System (ctx={ctx}, Qualität={quality}, limit={limit}).");
+                return;
+            }
+            println!("Hardware-Fit-Ranking (ctx={ctx}, Qualität={quality}):\n");
+            println!("{:<36} {:<9} {:<6} {:>6} {:>6} {:>6} {:>6}  Fit", "Modell", "Familie", "Quant", "GB", "KV", "Ges", "Score");
+            for r in &ranked {
+                let fit = if r.fits_gpu { "GPU" } else if r.fits_offload { "RAM-Offload" } else { "—" };
+                println!("{:<36} {:<9} {:<6} {:>6.1} {:>6.1} {:>6.1} {:>6.0}  {fit}",
+                    r.model_id, r.family, r.quant, r.weight_gb, r.kv_gb, r.total_gb, r.score);
+                if !r.task_match && !task.is_empty() {
+                    println!("    ⚠ Task-Mismatch: nicht für '{task}' optimiert");
+                }
+                for n in r.notes.iter().take(2) {
+                    println!("    · {n}");
+                }
+            }
+        }
+        Command::Tune { model, port, ctx, ngl, prompt_tokens, stress_tokens, max_output, gpu, passes, engine, mode, apply, rollback, approve_restart, on_complete, result_file, detach, require, only, allow_kv_tradeoff } => {
             match load_license(None) {
                 Some(l) if agentguard_core::license::feature_allowed(&l, "auto_optimization") => {}
                 _ => { eprintln!("feature 'auto_optimization' requires a Pro license (129 EUR). Run: agentguard license --key <file>"); std::process::exit(1); }
@@ -287,6 +484,46 @@ async fn main() {
                 eprintln!("tune reference must run on GPU 1 (got --gpu {gpu}). Refusing to drift off GPU 1.");
                 std::process::exit(1);
             }
+            // Completion-Trigger auflösen: CLI-Flag oder Env (agentenunabhängig).
+            let on_complete = on_complete
+                .or_else(|| std::env::var("AGENTGUARD_ON_COMPLETE").ok())
+                .filter(|s| !s.trim().is_empty());
+            // Agentenunabhängiger Detach: Selbst-Re-Exec über setsid, damit der
+            // Lauf Agenten-Timeouts / Backend-Restart-Fenster übersteht. Das
+            // Ergebnis landet in der Result-Datei, --on-complete weckt jeden
+            // Orchestrator — unabhängig von der Agenten-Runtime.
+            if detach {
+                let exe = match std::env::current_exe() {
+                    Ok(e) => e,
+                    Err(e) => { eprintln!("detach failed (current_exe): {e}"); std::process::exit(1); }
+                };
+                let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--detach").collect();
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                let log_path = format!("{home}/.local/state/agentguard/tune-detach.log");
+                if let Some(parent) = std::path::Path::new(&log_path).parent() {
+                    std::fs::create_dir_all(parent).ok();
+                }
+                let logf = match std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                    Ok(f) => f,
+                    Err(e) => { eprintln!("detach failed (log {log_path}): {e}"); std::process::exit(1); }
+                };
+                let mut c = std::process::Command::new("setsid");
+                c.arg(exe).args(&args).stdin(std::process::Stdio::null());
+                if let Ok(fc) = logf.try_clone() {
+                    c.stdout(std::process::Stdio::from(fc));
+                }
+                c.stderr(std::process::Stdio::from(logf));
+                match c.spawn() {
+                    Ok(child) => {
+                        println!("detached run started (pid {}), log: {log_path}", child.id());
+                        return;
+                    }
+                    Err(e) => { eprintln!("detach failed (setsid): {e}"); std::process::exit(1); }
+                }
+            }
+            // S3-Apply-Loop: explizite Freigabe pro Service-Restart + Audit-Log.
+            let policy = agentguard_core::tuning::RestartPolicy::new(&approve_restart);
+            let log_path = agentguard_core::transaction::default_log_path();
             if engine == "strata" {
                 if rollback {
                     let info = agentguard_core::tuning::detect_engine();
@@ -295,17 +532,53 @@ async fn main() {
                         eprintln!("no strata profile found to roll back");
                         std::process::exit(1);
                     }
-                    let ok = agentguard_core::tuning::rollback_strata(&profile, "127.0.0.1", 8280);
-                    if ok { println!("strata profile rolled back to .agentguard-bak"); }
-                    else { eprintln!("strata rollback failed"); std::process::exit(1); }
+                    match agentguard_core::tuning::rollback_strata(&profile, "127.0.0.1", 8280, &policy) {
+                        Ok(true) => println!("strata profile rolled back to .agentguard-bak"),
+                        Ok(false) => { eprintln!("strata rollback failed"); std::process::exit(1); }
+                        Err(e) => { eprintln!("strata rollback: {e}"); std::process::exit(1); }
+                    }
                     return;
                 }
                 let info = agentguard_core::tuning::detect_engine();
                 let profile = info.config_path.clone().unwrap_or_default();
                 if profile.is_empty() { eprintln!("no strata profile found"); std::process::exit(1); }
-                let candidates = agentguard_core::params::candidates_for(&mode, "strata");
-                let res = agentguard_core::tuning::tune_strata(&profile, "127.0.0.1", 8280, &info.model, &candidates, prompt_tokens, max_output, passes, apply);
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                if info.model.is_empty() {
+                    eprintln!("strata profile gefunden, aber Endpoint 127.0.0.1:8280 antwortet nicht — strata zuerst starten (systemctl start strata.service oder Launcher)");
+                    std::process::exit(1);
+                }
+                let mut candidates = agentguard_core::params::candidates_for(&mode, "strata");
+                // Fix3 (09.12.): --only-Filter — gezielter Mini-Sweep; führende
+                // Bindestriche optional (--spec == spec). Unbekanntes Flag →
+                // Abbruch VOR jedem Profil-Write.
+                if !only.is_empty() {
+                    let norm: Vec<String> = only.iter().map(|o| o.trim_start_matches('-').to_string()).collect();
+                    candidates.retain(|k, _| norm.iter().any(|o| o == k.trim_start_matches('-')));
+                    if candidates.is_empty() {
+                        let all = agentguard_core::params::candidates_for(&mode, "strata");
+                        let known: Vec<&str> = all.keys().map(|k| k.as_str()).collect();
+                        eprintln!("--only '{}' matchte kein Strata-Parameter — bekannt: {}", only.join(","), known.join(","));
+                        std::process::exit(1);
+                    }
+                }
+                // F4: Pins parsen (--require --flag=*** — vor dem Lauf
+                // validiert; tune_strata prüft die Flags gegen die Registry).
+                let mut pins = std::collections::HashMap::new();
+                for r in &require {
+                    match r.split_once('=') {
+                        Some((flag, value)) if flag.starts_with("--") && !value.is_empty() => {
+                            pins.insert(flag.to_string(), value.to_string());
+                        }
+                        _ => { eprintln!("--require '{r}' ungültig — Format: --require --flag=***"); std::process::exit(1); }
+                    }
+                }
+                match agentguard_core::tuning::tune_strata(&profile, "127.0.0.1", 8280, &info.model, &candidates, &pins, stress_tokens, max_output, passes, apply, allow_kv_tradeoff, &policy, Some(&log_path)) {
+                    Ok(res) => {
+                        if !res.summary_card.is_empty() { println!("{}", res.summary_card); }
+                        let json = serde_json::to_string_pretty(&res).unwrap();
+                        finish_tune_run(&json, result_file.as_deref(), on_complete.as_deref());
+                    }
+                    Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+                }
                 return;
             }
             if engine == "ollama" {
@@ -321,12 +594,18 @@ async fn main() {
                 let mut base = std::collections::HashMap::new();
                 base.insert("num_ctx".to_string(), ctx.to_string());
                 let candidates = agentguard_core::params::candidates_for(&mode, "ollama");
-                let res = agentguard_core::tuning::tune_ollama(&model, "127.0.0.1", 11434, &base, &candidates, passes);
+                let res = agentguard_core::tuning::tune_ollama(&model, "127.0.0.1", 11434, &base, &candidates, passes, Some(&log_path));
                 if let Some(svc) = &service {
+                    // VRAM-Guard: Ollama-Keepalive-Reservierung lösen, bevor die
+                    // Vision-Instanz neu startet (Lehre 2026-12-08: Keepalive
+                    // blockt VRAM -> Vision-Service startet nicht).
+                    let _ = std::process::Command::new("ollama").args(["stop", &model]).output();
+                    std::thread::sleep(std::time::Duration::from_secs(2));
                     eprintln!("restoring {svc}");
                     let _ = std::process::Command::new("sudo").args(["systemctl", "start", svc]).output();
                 }
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                let json = serde_json::to_string_pretty(&res).unwrap();
+                finish_tune_run(&json, result_file.as_deref(), on_complete.as_deref());
                 return;
             }
             // llama.cpp path
@@ -352,12 +631,13 @@ async fn main() {
                 base.insert(k.clone(), v.clone());
             }
             let candidates = agentguard_core::params::candidates_for(&mode, "llama.cpp");
-            let res = agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, prompt_tokens, max_output, &gpu, passes);
+            let res = agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, prompt_tokens, max_output, &gpu, passes, Some(&log_path));
             if let Some(svc) = &service {
                 eprintln!("restoring service {svc}");
                 let _ = std::process::Command::new("sudo").args(["systemctl", "start", svc]).output();
             }
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            let json = serde_json::to_string_pretty(&res).unwrap();
+            finish_tune_run(&json, result_file.as_deref(), on_complete.as_deref());
         }
         Command::LicenseIssue { tier, device, key_file, days } => {
             if !agentguard_core::license::features_for(&tier).iter().any(|f| f == "cli") {

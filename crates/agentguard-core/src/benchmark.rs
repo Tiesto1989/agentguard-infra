@@ -564,6 +564,187 @@ fn run_benchmark_inner(target: &BenchmarkTarget, prompt_tokens: usize, max_outpu
     })
 }
 
+// ---------------------------------------------------------------------------
+// Valider Stress-Needle-Benchmark (2026-12-08).
+//
+// Problem der alten Messung: ein degenerierter 1000x-"word"-Prompt misst
+// Spec-Decode-Burst-Raten auf trivialen Inhalt — keine reale Geschwindigkeit.
+// Dieser Benchmark baut ein GROSSES, variationsreiches Kontextfenster
+// (deutsche Filler-Sätze, LCG-seeded, nahezu einzigartig), vergräbt eine
+// geheime Nummer bei ~70 % Tiefe und eine mehrstufige Rechaufgabe bei ~20 %
+// Tiefe. Eine einzige Streaming-Completion muss beide Fragen im strikten
+// Format beantworten. Ein Messlauf liefert damit:
+//   • decode_tps   — reale Decode-Geschwindigkeit unter großem KV-Fenster
+//   • prefill_tps  — Prefill-Geschwindigkeit auf dem großen Prompt
+//   • needle_hit   — hat das Modell die vergrabene Nummer gefunden?
+//   • logic_hit    — hat das Modell die Arithmetik korrekt gelöst?
+// ---------------------------------------------------------------------------
+
+/// Geheime Nummer, bei ~70 % Tiefe im Stress-Kontext vergraben.
+pub const STRESS_SECRET: &str = "ZEBRA-9";
+
+/// Ergebnis eines Stress-Needle-Laufs (Speed + Korrektheit in einem Shot).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StressNeedleRun {
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
+    pub ttft_ms: f64,
+    /// Geschätzte Prompt-Größe (Wörter × 1,3) — über Läufe hinweg konsistent.
+    pub prompt_tokens_est: usize,
+    pub token_count: usize,
+    pub response: String,
+    pub needle_hit: bool,
+    pub logic_hit: bool,
+    pub context_tokens: usize,
+}
+
+/// Deterministischer LCG — gleicher Seed ⇒ gleicher Prompt ⇒ testbar.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.next() % (hi - lo + 1)
+    }
+}
+
+/// Variationsreiche deutsche Filler-Vorlagen ({a}/{b}/{c} werden mit
+/// wechselnden Zahlen gefüllt — vermeidet Wiederholungsmuster, die
+/// Spec-Decode unrealistisch aufblähen würden).
+const STRESS_TEMPLATES: &[&str] = &[
+    "Im Rechenzentrum {a} wurden am Tag {b} genau {c} Telemetriepunkte erfasst, ohne dass ein Alert ausgelöst wurde.",
+    "Das Wartungsteam prüfte die Kühlung in Halle {a} und stellte eine Abweichung von {c} Grad fest, die sich nach der Justage um {b} Prozent besserte.",
+    "In der Nachtschicht verarbeitete die Pipeline auf Knoten {a} rund {c} Ereignisse und sortierte {b} davon als Rauschen aus.",
+    "Die Protokollierung für Modul {a} zeigt eine mittlere Latenz von {c} Millisekunden bei {b} parallelen Anfragen.",
+    "Beim Inventurlauf am Standort {a} wurden {c} Einheiten gezählt, davon {b} als reserviert markiert.",
+    "Der Scheduler verteilte in Woche {b} {c} Jobs auf die Knoten, wobei Knoten {a} den größten Anteil übernahm.",
+    "Das Monitoring erfasste für Sensorgruppe {a} etwa {c} Messwerte pro Stunde, mit Spitzen von {b} beim Anlauf.",
+    "In der Sicherungskopie auf Band {a} wurden {c} Prüfsummen verifiziert; {b} Kopien wurden neu geschrieben.",
+    "Das Netzwerksegment {a} wies im Beobachtungszeitraum eine Paktrate von {c} pro Sekunde bei {b} aktiven Flows auf.",
+    "Die Modellvalidierung auf Cluster {a} umfasste {c} Beispiele, von denen {b} als konsistent bewertet wurden.",
+    "Beim Lasttest gegen Dienst {a} wurden {c} gleichzeitige Sessions aufgebaut und {b} davon aufrechterhalten.",
+    "Das Logarchiv von Instanz {a} wurde um {c} neue Einträge ergänzt, von denen {b} automatisch klassifiziert wurden.",
+];
+
+/// Baut den Stress-Prompt. Gibt (prompt, geheime Nummer, Logik-Antwort) zurück.
+/// `context_tokens` ist das Ziel-Wortbudget (deutsche Tokens ≈ Wörter × 1,3).
+pub fn build_stress_prompt(context_tokens: usize, seed: u64) -> (String, String, usize) {
+    let context_tokens = context_tokens.max(200);
+    let mut lcg = Lcg(seed.max(1));
+    // Logik: 7 Paletten → in der Nacht Verdopplung (14) → morgen 5 verloren = 9
+    let logic_answer = 9usize;
+    let logic_at = (context_tokens as f64 * 0.20) as usize;
+    let needle_at = (context_tokens as f64 * 0.70) as usize;
+    let mut words = 0usize;
+    let mut parts: Vec<String> = Vec::new();
+    let mut logic_inserted = false;
+    let mut needle_inserted = false;
+    while words < context_tokens {
+        if !logic_inserted && words >= logic_at {
+            parts.push(
+                "Lagerbestand-Vermerk: Am Montagmorgen sind 7 Paletten im Lager. \
+                 In der Nacht verdoppelte sich der Bestand. \
+                 Am nächsten Morgen gingen 5 Paletten verloren."
+                    .to_string(),
+            );
+            words += 27;
+            logic_inserted = true;
+        }
+        if !needle_inserted && words >= needle_at {
+            parts.push(format!(
+                "Interne Notiz für das Laborprotokoll: Die Sicherheitsnummer für die Nachtschicht lautet {STRESS_SECRET}. \
+                 Diese Nummer wurde vom Sicherheitsbeauftragten freigegeben."
+            ));
+            words += 21;
+            needle_inserted = true;
+        }
+        let t = STRESS_TEMPLATES[(lcg.next() as usize) % STRESS_TEMPLATES.len()];
+        let s = t
+            .replace("{a}", &lcg.range(1, 40).to_string())
+            .replace("{b}", &lcg.range(1, 28).to_string())
+            .replace("{c}", &lcg.range(100, 999).to_string());
+        words += s.split_whitespace().count();
+        parts.push(s);
+    }
+    let prompt = format!(
+        "{}\n\nLese den Textabschnitt oben und beantworte zwei Fragen:\n\
+         1) Wie lautet die interne Sicherheitsnummer für die Nachtschicht?\n\
+         2) Wie viele Paletten sind am nächsten Morgen im Lager?\n\
+         Antworte GENAU in dieser einen Zeile, sonst nichts: CODE=<Sicherheitsnummer>; PALETTEN=<Anzahl>",
+        parts.join(" ")
+    );
+    (prompt, STRESS_SECRET.to_string(), logic_answer)
+}
+
+/// Parst `PALETTEN=<n>` aus der Antwort.
+fn parse_palletten(response: &str) -> Option<usize> {
+    let idx = response.find("PALETTEN=")? + "PALETTEN=".len();
+    let digits: String = response[idx..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// Führt den Stress-Needle-Benchmark aus: großes, variationsreiches
+/// Kontext + vergrabene geheime Nummer + Arithmetik — alles in EINER
+/// Streaming-Completion. Liefert reale Decode-/Prefill-Speed plus
+/// Needle-/Logic-Treffer.
+pub fn run_stress_benchmark(
+    target: &BenchmarkTarget,
+    context_tokens: usize,
+    max_output: usize,
+    timeout_ms: u64,
+) -> Result<StressNeedleRun, String> {
+    let (prompt, secret, logic_answer) = build_stress_prompt(context_tokens, 42);
+    let body = serde_json::json!({
+        "model": target.model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_output,
+        "stream": true,
+    });
+    let (status, tokens, _raw) = crate::http::http_post_stream(
+        &target.host,
+        target.port,
+        &target.path,
+        &body.to_string(),
+        timeout_ms,
+    )?;
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    if tokens.is_empty() {
+        return Err("stream produced no tokens".into());
+    }
+    let ttft = tokens[0].at_ms;
+    let last = tokens[tokens.len() - 1].at_ms;
+    let response: String = tokens.iter().map(|t| t.text.as_str()).collect();
+    let decode_window_s = ((last - ttft).max(1)) as f64 / 1000.0;
+    let decode_tps = (tokens.len().saturating_sub(1)) as f64 / decode_window_s;
+    let prompt_words = prompt.split_whitespace().count();
+    let prompt_tokens_est = (prompt_words as f64 * 1.3) as usize;
+    let prefill_tps = prompt_tokens_est as f64 / ((ttft.max(1)) as f64 / 1000.0);
+    let needle_hit = response.contains(&secret);
+    let logic_hit = parse_palletten(&response) == Some(logic_answer);
+    Ok(StressNeedleRun {
+        decode_tps,
+        prefill_tps,
+        ttft_ms: ttft as f64,
+        prompt_tokens_est,
+        token_count: tokens.len(),
+        response,
+        needle_hit,
+        logic_hit,
+        context_tokens,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,5 +806,64 @@ mod tests {
         let origin = detect_agent_origin();
         std::env::remove_var("HERMES_HOME");
         assert_eq!(origin, Some("hermes".to_string()));
+    }
+
+    #[test]
+    fn stress_prompt_buries_needle_and_logic() {
+        let (p, secret, answer) = build_stress_prompt(4000, 42);
+        assert_eq!(secret, STRESS_SECRET);
+        assert_eq!(answer, 9);
+        assert!(p.contains(STRESS_SECRET));
+        assert!(p.contains("7 Paletten"));
+        assert!(p.contains("PALETTEN="));
+        // Die Nadel muss TIEF vergraben sein — nicht am Prompt-Anfang.
+        let pos = p.find(STRESS_SECRET).unwrap();
+        assert!(pos > p.len() / 2, "needle sits at {}/{} chars", pos, p.len());
+        // Der Logik-Vermerk sitzt im vorderen Drittel.
+        let lpos = p.find("7 Paletten").unwrap();
+        assert!(lpos < p.len() / 2);
+        // Skalierung: 4x Kontext ⇒ deutlich längerer Prompt.
+        let (p2, _, _) = build_stress_prompt(16000, 42);
+        assert!(p2.len() > p.len() * 3);
+    }
+
+    fn stress_mock(content_parts: &[&str]) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let parts: Vec<String> = content_parts.iter().map(|s| s.to_string()).collect();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let mut body = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+            for piece in &parts {
+                body.push_str(&format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n", piece));
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            body.push_str("data: [DONE]\n");
+            sock.write_all(body.as_bytes()).unwrap();
+        });
+        port
+    }
+
+    #[test]
+    fn stress_benchmark_hits_on_correct_answer() {
+        let port = stress_mock(&["CODE=ZEBRA-9; ", "PALETTEN=9"]);
+        let target = BenchmarkTarget { provider: "mock".into(), host: "127.0.0.1".into(), port, path: "/v1/chat/completions".into(), model: "mock-model".into() };
+        let run = run_stress_benchmark(&target, 500, 32, 10000).unwrap();
+        assert!(run.needle_hit, "response: {}", run.response);
+        assert!(run.logic_hit, "response: {}", run.response);
+        assert!(run.decode_tps > 0.0);
+        assert!(run.prefill_tps > 0.0);
+        assert_eq!(run.context_tokens, 500);
+    }
+
+    #[test]
+    fn stress_benchmark_misses_on_wrong_answer() {
+        let port = stress_mock(&["CODE=XXX; PALETTEN=7"]);
+        let target = BenchmarkTarget { provider: "mock".into(), host: "127.0.0.1".into(), port, path: "/v1/chat/completions".into(), model: "mock-model".into() };
+        let run = run_stress_benchmark(&target, 500, 32, 10000).unwrap();
+        assert!(!run.needle_hit);
+        assert!(!run.logic_hit);
     }
 }

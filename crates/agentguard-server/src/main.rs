@@ -100,6 +100,7 @@ struct BenchReq {
 }
 fn default_prompt() -> usize { 512 }
 fn default_output() -> usize { 128 }
+fn default_stress() -> usize { 16384 }
 
 fn db_path() -> String {
     std::env::var("AGENTGUARD_DB").unwrap_or_else(|_| "agentguard.db".into())
@@ -232,7 +233,9 @@ async fn api_rules() -> Response {
 }
 
 fn transactions_file() -> String {
-    std::env::var("AGENTGUARD_TX").unwrap_or_else(|_| "artifacts/transactions.json".into())
+    // S3: gemeinsames Audit-Log für CLI und Server (Override: AGENTGUARD_TX,
+    // sonst ~/.local/state/agentguard/transactions.json — CWD-unabhängig).
+    agentguard_core::transaction::default_log_path()
 }
 
 async fn api_transactions() -> Json<serde_json::Value> {
@@ -393,6 +396,9 @@ struct TuneReq {
     ngl: u32,
     #[serde(default = "default_prompt")]
     prompt_tokens: usize,
+    /// Wort-Budget für den validen Stress-Needle-Benchmark (Strata-Messung).
+    #[serde(default = "default_stress")]
+    stress_tokens: usize,
     #[serde(default = "default_output")]
     max_output: usize,
     #[serde(default = "default_mode")]
@@ -403,6 +409,19 @@ struct TuneReq {
     apply: bool,
     #[serde(default)]
     rollback: bool,
+    /// 1.2.1: KV-Trade-off (k8v4/q4_0) automatisch übernehmen, wenn Gates
+    /// passen und echter Gewinn da ist. Default false → nur Vorschlag.
+    #[serde(default)]
+    allow_kv_tradeoff: bool,
+    /// S3-Apply-Loop: Dienste, deren Neustart in diesem Lauf erlaubt ist
+    /// (z. B. ["strata"]). Ohne Freigabe wird strata.service nicht gestartet/neugestartet.
+    #[serde(default)]
+    approve_restart: Vec<String>,
+    /// F4: Feste Vorgaben, die immer gesetzt bleiben (Format "FLAG=***",
+    /// z. B. ["--max-context=131072", "--kv=int8"]). Gepinnte Parameter
+    /// werden nie geswept; unbekannte Flags lehnt die API mit 400 ab.
+    #[serde(default)]
+    pins: Vec<String>,
 }
 fn default_ctx() -> usize { 4096 }
 fn default_ngl() -> u32 { 99 }
@@ -428,12 +447,35 @@ async fn api_tune(Json(req): Json<TuneReq>) -> Response {
     let ctx = req.ctx;
     let ngl = req.ngl;
     let pt = req.prompt_tokens;
+    let st = req.stress_tokens;
     let mo = req.max_output;
     let mode = req.mode;
     let engine = req.engine;
     let apply = req.apply;
     let rollback = req.rollback;
+    let allow_kv_tradeoff = req.allow_kv_tradeoff;
+    let approve_restart = req.approve_restart.clone();
+    let log_path = agentguard_core::transaction::default_log_path();
+    // S3-Apply-Loop: strata.service (geschützte Unit) wird NUR nach expliziter
+    // Freigabe (approve_restart) neu gestartet — auch nicht über die API.
+    let pre_policy = agentguard_core::tuning::RestartPolicy::new(&approve_restart);
+    let wants_strata = engine == "strata" || (engine.is_empty() && port == 8280);
+    if wants_strata && !pre_policy.allows("strata.service") {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": pre_policy.denial("strata.service") }))).into_response();
+    }
+    // F4: Pins parsen (["--flag=***") — Formatprüfung VOR dem Lauf;
+    // die Flag-Validierung gegen die Registry passiert tune_strata.
+    let mut pins = std::collections::HashMap::new();
+    for r in &req.pins {
+        match r.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") && !value.is_empty() => {
+                pins.insert(flag.to_string(), value.to_string());
+            }
+            _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("pins-Eintrag '{r}' ungültig — Format: --flag=***")}))).into_response(),
+        }
+    }
     let handle = tokio::task::spawn_blocking(move || {
+        let policy = agentguard_core::tuning::RestartPolicy::new(&approve_restart);
         if engine == "strata" || engine.is_empty() && port == 8280 {
             let info = agentguard_core::tuning::detect_engine();
             let profile = info.config_path.clone().unwrap_or_default();
@@ -441,12 +483,16 @@ async fn api_tune(Json(req): Json<TuneReq>) -> Response {
                 return serde_json::json!({"error": "no strata profile found"});
             }
             if rollback {
-                let ok = agentguard_core::tuning::rollback_strata(&profile, "127.0.0.1", 8280);
-                return serde_json::json!({"rolled_back": ok});
+                return match agentguard_core::tuning::rollback_strata(&profile, "127.0.0.1", 8280, &policy) {
+                    Ok(ok) => serde_json::json!({"rolled_back": ok}),
+                    Err(e) => serde_json::json!({"error": e}),
+                };
             }
             let candidates = agentguard_core::params::candidates_for(&mode, "strata");
-            let res = agentguard_core::tuning::tune_strata(&profile, "127.0.0.1", 8280, &info.model, &candidates, pt, mo, 2, apply);
-            return serde_json::to_value(&res).unwrap();
+            return match agentguard_core::tuning::tune_strata(&profile, "127.0.0.1", 8280, &info.model, &candidates, &pins, st, mo, 2, apply, allow_kv_tradeoff, &policy, Some(&log_path)) {
+                Ok(res) => serde_json::to_value(&res).unwrap(),
+                Err(e) => serde_json::json!({"error": e}),
+            };
         }
         if engine == "ollama" {
             let pid = agentguard_core::tuning::running_llama_pid();
@@ -459,7 +505,7 @@ async fn api_tune(Json(req): Json<TuneReq>) -> Response {
             let mut base = std::collections::HashMap::new();
             base.insert("num_ctx".to_string(), ctx.to_string());
             let candidates = agentguard_core::params::candidates_for(&mode, "ollama");
-            let res = agentguard_core::tuning::tune_ollama(&model, "127.0.0.1", 11434, &base, &candidates, 2);
+            let res = agentguard_core::tuning::tune_ollama(&model, "127.0.0.1", 11434, &base, &candidates, 2, Some(&log_path));
             if let Some(svc) = &service {
                 let _ = std::process::Command::new("sudo").args(["systemctl", "start", svc]).output();
             }
@@ -487,7 +533,7 @@ async fn api_tune(Json(req): Json<TuneReq>) -> Response {
             base.insert(k.clone(), v.clone());
         }
         let candidates = agentguard_core::params::candidates_for(&mode, "llama.cpp");
-        let res = agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, pt, mo, "1", 2);
+        let res = agentguard_core::tuning::tune_llama(&model, port, &base, &candidates, pt, mo, "1", 2, Some(&log_path));
         if let Some(svc) = &service {
             eprintln!("restoring service {svc}");
             let _ = std::process::Command::new("sudo").args(["systemctl", "start", svc]).output();

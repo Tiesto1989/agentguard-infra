@@ -28,7 +28,7 @@ pub fn llama_params() -> Vec<Param> {
 
 pub fn strata_params() -> Vec<Param> {
     vec![
-        Param { flag: "--kv", meaning: "KV storage precision: fp16, int8, q4_0 (Hadamard-rotated), k8v4 (INT8 K + rotated Q4_0 V, 816 B/cell). Lower = less VRAM, faster decode.", value_type: "enum", candidates: vec!["fp16", "int8", "q4_0", "k8v4"] },
+        Param { flag: "--kv", meaning: "KV storage precision: fp16, int8, q4_0 (Hadamard-rotated), k8v4 (INT8 K + rotated Q4_0 V, 816 B/cell). Unter int8 spart das VRAM, aber die Quantisierung kostet Qualität — der Tuner verwirft Sub-int8-Stufen als Downgrade (Domain-Regel 08.12.), außer explizit gepinnt.", value_type: "enum", candidates: vec!["fp16", "int8", "q4_0", "k8v4"] },
         Param { flag: "--kv-resident", meaning: "KV streaming: keep N cells of each QSA layer in VRAM (min 20480), rest in pinned RAM; freed VRAM goes to expert slots. 0 = all in VRAM.", value_type: "int", candidates: vec!["0", "32768", "65536"] },
         Param { flag: "--kv-grow", meaning: "KV takes VRAM only for cells requests reach; expert cache holds the rest, giving slots back as context grows.", value_type: "bool", candidates: vec!["true", "false"] },
         Param { flag: "--spec", meaning: "MTP drafter verify window: how many tokens it proposes per check (setup writes 4; can grow to 8).", value_type: "int", candidates: vec!["2", "4", "6", "8"] },
@@ -40,8 +40,9 @@ pub fn strata_params() -> Vec<Param> {
         Param { flag: "--expert-cache-per-layer", meaning: "Give each layer its OWN expert slots instead of one shared counter (much higher hit rate: 21% at 8/layer vs 3% shared).", value_type: "bool", candidates: vec!["true", "false"] },
         Param { flag: "--adapt-min-gain", meaning: "Adaptive tier swaps an expert in only when its routing count beats the replaced one by more than F (default 1.5; higher = fewer, surer swaps).", value_type: "float", candidates: vec!["1.0", "1.5", "2.0"] },
         Param { flag: "--adapt-async", meaning: "Adaptive swaps advance between verify windows instead of a window waiting for a whole round. Not bit-exact run to run.", value_type: "bool", candidates: vec!["true", "false"] },
-        Param { flag: "--max-context", meaning: "KV/state capacity in tokens. Larger = more KV memory; only raise if VRAM/RAM allow.", value_type: "int", candidates: vec!["8192", "32768", "131072", "262144"] },
+        Param { flag: "--max-context", meaning: "KV/state capacity in tokens. Larger = more KV memory; only raise if VRAM/RAM allow. Trade-off: KV-Präzision (int8/k8v4/q4_0) entscheidet Speicher pro Token — niedrigerer KV-Typ macht Platz für größere Fenster.", value_type: "int", candidates: vec!["8192", "16384", "32768", "65536", "98304", "131072", "196608", "262144", "393216", "524288"] },
         Param { flag: "--prompt-cache", meaning: "Keep N conversation checkpoints between requests (default 6, ~118 MB RAM each). 0 = read every prompt from start.", value_type: "int", candidates: vec!["0", "4", "6"] },
+        Param { flag: "--prompt-cache-every", meaning: "Also checkpoint every N fresh prompt tokens (0 = off).", value_type: "int", candidates: vec!["0", "8192", "16384"] },
         Param { flag: "--conversation-cache-mib", meaning: "RAM budget for parked conversations (sized from free RAM, up to 8192; 0 = off).", value_type: "int", candidates: vec!["0", "1024", "4096"] },
         Param { flag: "--batch", meaning: "Decode up to N requests together in batch slots (2..8), each with its own session. Needs VRAM per slot.", value_type: "int", candidates: vec!["0", "2", "4"] },
         Param { flag: "--pool-workers", meaning: "CPU expert pool worker count. Default 0 = every physical core except the host loop.", value_type: "int", candidates: vec!["0", "4", "8"] },
@@ -55,7 +56,20 @@ pub fn strata_params() -> Vec<Param> {
         Param { flag: "--resident-cpu-experts", meaning: "With mmap and static profile: keep experts the GPU cache doesn't hold resident in RAM.", value_type: "bool", candidates: vec!["true", "false"] },
         Param { flag: "--no-ple", meaning: "Explicit diagnostic ablation of the PLE layer (layer 1's PLE silently skipped without --ple-gguf).", value_type: "bool", candidates: vec!["true", "false"] },
         Param { flag: "--short-read", meaning: "Read at most N fresh text tokens through decode windows instead of batched prompt path (0 = off).", value_type: "int", candidates: vec!["0", "64", "128"] },
-        Param { flag: "--prompt-cache-every", meaning: "Also checkpoint every N fresh prompt tokens (0 = off).", value_type: "int", candidates: vec!["0", "8192", "16384"] },
+        // --- 2026-12-08 verifiziert gegen Engine 0.1.73 (--help + Binary-Strings).
+        // Entfernt (falscher Typ / erfundene Bedeutung / Diagnose-only / mehrdeutig):
+        //   --draft (echt: enum mtp|dflash2, nicht ""|auto — leeres Argument
+        //   konnte den Start killen), --draft-cap/--draft-conf (nur mit
+        //   dflash2), --mtp-draft-vocab (Pfad-Flag, Typ unklar), --native
+        //   (Pfad-Flag mit Wert, keine bool!), --native-bf16, --native-flash-
+        //   attn-short, --prefill-pipe (nimmt Wert R), --prefill-head-alias,
+        //   --vram-elastic (opt-in, OOM-Risiko), --expert-cache-cpu-order
+        //   (Bedeutung im Help widerspricht), --sync-every-layer (Debug),
+        //   --trim-stage-weights (Bedeutung widerspricht).
+        // bool-Flags werden vom Sweep als Bare-Flags geschrieben (siehe
+        // tuning::set_arg) — "true" setzt das Flag, "false" entfernt es.
+        Param { flag: "--mtp-hnorm", meaning: "MTP hidden-norm mode: pooled or stream.", value_type: "enum", candidates: vec!["pooled", "stream"] },
+        Param { flag: "--mtp-max-t", meaning: "Cap the MTP's verify windows at M tokens (0 = follow --spec).", value_type: "int", candidates: vec!["0", "2", "3", "4"] },
         Param { flag: "--temperature", meaning: "Sampling temperature. 0 = greedy/deterministic (best for benchmarking).", value_type: "float", candidates: vec!["0.0", "0.55", "0.8"] },
     ]
 }
@@ -68,6 +82,20 @@ pub fn ollama_params() -> Vec<Param> {
         Param { flag: "num_batch", meaning: "Batch size for prompt processing.", value_type: "int", candidates: vec!["512", "1024", "2048"] },
         Param { flag: "temperature", meaning: "Sampling temperature. 0 = deterministic (best for benchmarking).", value_type: "float", candidates: vec!["0.0", "0.5", "0.8"] },
     ]
+}
+
+/// KV-Präzisions-Rang (08.12., revidiert 09.12.): höher = präziser. Unbekannte
+/// Werte sind neutral (= int8), damit Pins/Exoten nichts blockieren. Die
+/// alte Hartregel „sub-int8 = nie übernehmen" wurde mit 1.2.1 zur
+/// Nutzerentscheidung (--allow-kv-tradeoff); der Rang klassifiziert nur Vorschläge.
+pub fn kv_precision_rank(value: &str) -> i32 {
+    match value {
+        "fp16" | "f16" => 2,
+        "int8" | "i8" => 1,
+        "k8v4" => 0,
+        "q4_0" | "q4" => -1,
+        _ => 1,
+    }
 }
 
 pub fn params_for(engine: &str) -> Vec<Param> {
@@ -92,6 +120,17 @@ mod tests {
     }
 
     #[test]
+    fn kv_precision_rank_orders_and_defaults_neutral() {
+        let p = kv_precision_rank;
+        // Präzision: fp16 > int8 > k8v4 (Q4_0-V) > q4_0
+        assert!(p("fp16") > p("int8"));
+        assert!(p("int8") > p("k8v4"));
+        assert!(p("k8v4") > p("q4_0"));
+        // Unbekannt = neutral (int8), blockiert Pins/Exoten nicht.
+        assert_eq!(p("irgendwas"), p("int8"));
+    }
+
+    #[test]
     fn candidates_for_modes() {
         let fast = candidates_for("fast", "llama.cpp");
         assert!(fast.len() <= 3, "fast should be small, got {}", fast.len());
@@ -99,6 +138,64 @@ mod tests {
         assert!(!full.is_empty());
         let standard = candidates_for("standard", "ollama");
         assert!(standard.contains_key("num_ctx"));
+        // A (09.12.): --prefill gehört in den strata-Standard-Sweep —
+        // Prompt-Verarbeitung muss messbar sein, nicht nur Full-Mode.
+        let strata_standard = candidates_for("standard", "strata");
+        assert!(strata_standard.contains_key("--prefill"), "strata standard muss --prefill sweppen");
+        // 1.2.1 (Björn): Kontextgröße gehört in alle drei Scanvarianten.
+        let strata_fast = candidates_for("fast", "strata");
+        assert!(strata_fast.contains_key("--max-context"), "strata fast muss --max-context sweppen");
+        assert!(strata_standard.contains_key("--max-context"), "strata standard muss --max-context sweppen");
+    }
+
+    /// 1.2.1: dichte Kontextleiter — kleine Sprünge, Auslotung bis 512k.
+    #[test]
+    fn max_context_ladder_dense_to_512k() {
+        let sp = strata_params();
+        let p = sp.iter().find(|p| p.flag == "--max-context").unwrap();
+        let vals: Vec<u64> = p.candidates.iter().map(|c| c.parse().unwrap()).collect();
+        assert!(vals.len() >= 8, "dichte Leiter, got {}", vals.len());
+        assert!(vals.windows(2).all(|w| w[1] > w[0]), "streng steigend");
+        assert!(vals.windows(2).all(|w| w[1] <= w[0] * 2), "Sprünge ≤ 2× (maximum ausloten, nicht überspringen)");
+        assert!(vals.contains(&524288), "512k-Obergrenze enthalten");
+        assert!(vals.contains(&8192), "kleiner Kontext bleibt drin (Vorschlagsziel für 8k-Nutzer)");
+    }
+
+    /// B5-Guard: kein Kandidat darf leer sein (das alte `--draft ""` hätte
+    /// einen leeren Wert ans Engine-Argument gehängt und den Start killen
+    /// können). bool-Parameter nutzen ausschließlich "true"/"false".
+    #[test]
+    fn no_empty_candidates_and_bool_shape() {
+        for engine in ["llama.cpp", "strata", "ollama"] {
+            for p in params_for(engine) {
+                assert!(!p.candidates.is_empty(), "{}: keine Kandidaten", p.flag);
+                for c in &p.candidates {
+                    assert!(!c.is_empty(), "{}: leerer Kandidat", p.flag);
+                    assert!(!c.contains(' '), "{}: Kandidat mit Leerzeichen '{c}'", p.flag);
+                }
+                if p.value_type == "bool" {
+                    assert_eq!(p.candidates, vec!["true", "false"], "{}: bool-Form", p.flag);
+                }
+            }
+        }
+    }
+
+    /// B5-Guard: entfernte, ungeprüfte Flags dürfen nicht zurückkehren.
+    #[test]
+    fn removed_unverified_flags_stay_out() {
+        let flags: Vec<&str> = strata_params().iter().map(|p| p.flag).collect();
+        for bad in ["--draft", "--draft-cap", "--draft-conf", "--native", "--native-bf16",
+                    "--native-flash-attn-short", "--prefill-pipe", "--prefill-head-alias",
+                    "--vram-elastic", "--expert-cache-cpu-order", "--sync-every-layer",
+                    "--trim-stage-weights", "--mtp-draft-vocab"] {
+            assert!(!flags.contains(&bad), "{bad} wurde entfernt und darf nicht wieder rein");
+        }
+        // Verifizierte Korrekturen sind drin.
+        let params = strata_params();
+        let hnorm = params.iter().any(|p| p.flag == "--mtp-hnorm");
+        assert!(hnorm);
+        let p = params.iter().find(|p| p.flag == "--mtp-hnorm").unwrap();
+        assert_eq!(p.candidates, vec!["pooled", "stream"]);
     }
 }
 
@@ -107,13 +204,13 @@ pub fn candidates_for(mode: &str, engine: &str) -> HashMap<String, Vec<String>> 
     let quick_flags: &[&str] = match engine {
         "llama.cpp" => &["--cache-type-v", "--cache-type-k", "-fa", "--ctx-size", "--n-gpu-layers", "--temperature"],
         "ollama" => &["num_ctx", "num_gpu", "num_batch", "temperature"],
-        "strata" => &["--spec", "--kv", "--expert-cache", "--temperature", "--expert-cache-per-layer", "--adapt-async", "--mmap-experts", "--peer-device"],
+        "strata" => &["--spec", "--kv", "--expert-cache", "--temperature", "--expert-cache-per-layer", "--adapt-async", "--mmap-experts", "--prefill", "--max-context"],
         _ => &[],
     };
     let fast_flags: &[&str] = match engine {
         "llama.cpp" => &["--cache-type-v", "--ctx-size"],
         "ollama" => &["num_ctx", "num_gpu"],
-        "strata" => &["--spec", "--kv"],
+        "strata" => &["--spec", "--kv", "--max-context"],
         _ => &[],
     };
 

@@ -40,6 +40,20 @@ signed license for the respective tier plus the signed update channel.
 Rollback demo: a config change caused a measured regression (47.9 → 16.5 tok/s); the transaction
 engine rolled back automatically and the config was restored SHA-256-identical.
 
+### 1.2.1 — KV-cache and context-size decisions (Dec 2026)
+
+KV-cache quantization is now an explicit, evidence-backed user decision (`--allow-kv-tradeoff`),
+with a dense context ladder up to 524288. Measured on the reference box with a 35B MoE
+(Qwen4-35B-A3B UD-IQ4_XS):
+
+| Question | Measured answer |
+|---|---|
+| Best KV cache @128k | `k8v4`: 181.2 tok/s, −23 % KV RAM vs int8, all quality gates ✓ |
+| Context sweet spot | ~196k tokens (181.8 tok/s); 512k works but costs −13 % throughput |
+| 200k-token real workload | ingest 72.8 s (2,742 tok/s prefill) · needle Q&A 7.9 s (92 % prefix cache) · compress 11.8 s · needles 3/3 exact |
+
+Silent KV downgrades remain hard-blocked; any trade-off is a user decision with the numbers on the table.
+
 ## Build & test
 
 ```bash
@@ -48,6 +62,19 @@ cargo build --release
 ```
 
 Requires Rust 1.70+ and Linux x86_64.
+
+## Get AgentGuard
+
+The core is MIT and free. Packaged releases ship with a pre-issued Ed25519-signed
+license for your tier, the signed update channel and the full tuned preset catalog:
+
+- **Starter €19** — single box, core tuner
+- **Basic €39** — + hardware baseline runs
+- **Advanced €79** — + server mode & web UI
+- **Pro €129** — + all tuning stages (KV, context, speculative)
+- **Complete €199** — + priority support, all current and future tiers
+
+→ [bjoernix77.gumroad.com](https://bjoernix77.gumroad.com) — tiers: `agentguard-starter` … `agentguard-complete`
 
 ## License
 
